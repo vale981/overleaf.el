@@ -328,6 +328,21 @@ Used to inhibit the change detection.")
 (defvar-local overleaf--force-close nil
   "If t the connection will not be reestablished upon disconnection.")
 
+(defvar-local overleaf--reconnect-timer nil
+  "Timer for the next automatic reconnect, or nil.")
+
+(defvar-local overleaf--reconnect-delay 1
+  "Delay in seconds for the next reconnect, capped at 60 seconds.")
+
+(defvar-local overleaf--connection-token nil
+  "Identity of the current asynchronous connection attempt.")
+
+(defvar-local overleaf--connection-timeout nil
+  "Watchdog covering HTTP negotiation and the initial document download.")
+
+(defvar-local overleaf--http-process nil
+  "Curl process for the current connection attempt.")
+
 (defvar-local overleaf--websocket nil
   "The websocket instance connected to overleaf.")
 
@@ -341,6 +356,9 @@ See `overleaf--edit-queue'.")
 
 (defvar-local overleaf--edits-in-flight nil
   "If non-nil, we still await the acknowledgment from overleaf.")
+
+(defvar-local overleaf--last-change-type nil)
+(defvar-local overleaf--deletion-buffer "")
 
 (defvar-local overleaf--doc-version -2
   "Current version of the document.")
@@ -585,25 +603,89 @@ The context window size is configured using `overleaf-context-size'."
       (overleaf--debug "Got message %S" frame)
       (overleaf--parse-message ws (websocket-frame-text frame)))))
 
+(defun overleaf--cancel-connection-attempt ()
+  "Invalidate callbacks and cancel the outstanding connection request."
+  (setq overleaf--connection-token nil)
+  (when (timerp overleaf--connection-timeout)
+    (cancel-timer overleaf--connection-timeout))
+  (setq overleaf--connection-timeout nil)
+  (when (and (processp overleaf--http-process)
+             (process-live-p overleaf--http-process))
+    (delete-process overleaf--http-process))
+  (setq overleaf--http-process nil))
+
+(defun overleaf--cancel-reconnect ()
+  "Cancel automatic reconnection and invalidate any in-progress attempt."
+  (when (timerp overleaf--reconnect-timer)
+    (cancel-timer overleaf--reconnect-timer))
+  (setq overleaf--reconnect-timer nil)
+  (overleaf--cancel-connection-attempt))
+
+(defun overleaf--close-transport ()
+  "Close transport resources without discarding local edit state."
+  (when (timerp overleaf--flush-edit-queue-timer)
+    (cancel-timer overleaf--flush-edit-queue-timer))
+  (setq overleaf--flush-edit-queue-timer nil)
+  (when overleaf--user-positions
+    (maphash (lambda (_ overlay) (delete-overlay overlay))
+             overleaf--user-positions)
+    (clrhash overleaf--user-positions))
+  (when overleaf--websocket
+    (let ((ws overleaf--websocket))
+      ;; Remove ownership before closing: websocket-close invokes on-close,
+      ;; and a late callback must not tear down a replacement connection.
+      (setq overleaf--websocket nil)
+      (remhash ws overleaf--ws->buffer-table)
+      (condition-case nil (websocket-close ws) (error nil)))))
+
+(defun overleaf--schedule-reconnect ()
+  "Schedule one reconnect with exponential backoff, without blocking Emacs."
+  (unless (or overleaf--force-close overleaf--reconnect-timer)
+    (let ((buffer (current-buffer))
+          (delay overleaf--reconnect-delay)
+          timer)
+      (setq timer
+            (run-with-timer
+             delay nil
+             (lambda ()
+               (when (buffer-live-p buffer)
+                 (with-current-buffer buffer
+                   (when (eq timer overleaf--reconnect-timer)
+                     (setq overleaf--reconnect-timer nil)
+                     (overleaf--start-connection)))))))
+      (setq overleaf--reconnect-timer timer
+            overleaf--reconnect-delay (min 60 (* 2 delay)))
+      (overleaf--message "Offline; retrying in %s seconds. Local edits retained." delay)
+      (overleaf--update-modeline))))
+
+(defun overleaf--connection-failed (buffer token &optional stop)
+  "Handle a failed attempt for BUFFER and TOKEN.
+If STOP is non-nil, require user action instead of retrying."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when (eq token overleaf--connection-token)
+        (overleaf--cancel-connection-attempt)
+        (overleaf--close-transport)
+        (setq buffer-read-only nil)
+        (if stop
+            (overleaf--message "%s" stop)
+          (overleaf--schedule-reconnect))
+        (overleaf--update-modeline)))))
+
 (defun overleaf--on-close (ws)
-  "Handle the closure of the websocket WS."
-  (let ((overleaf--buffer
-         (gethash ws overleaf--ws->buffer-table)))
+  "Handle closure of WS without making network requests in the callback."
+  (let ((buffer (gethash ws overleaf--ws->buffer-table)))
     (remhash ws overleaf--ws->buffer-table)
-    (when (buffer-live-p overleaf--buffer)
-      (with-current-buffer overleaf--buffer
-        (when overleaf--websocket
-          (overleaf--message "Websocket for document %s closed." overleaf-document-id)
-          (setq-local buffer-read-only nil)
-          (cancel-timer overleaf--flush-edit-queue-timer)
-          (setq-local overleaf--websocket nil)
-          (overleaf--update-modeline)
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (when (eq ws overleaf--websocket)
+          (setq overleaf--websocket nil)
+          (overleaf--cancel-connection-attempt)
+          (overleaf--close-transport)
+          (setq buffer-read-only nil)
           (unless overleaf--force-close
-            (with-current-buffer overleaf--buffer
-              (setq buffer-read-only t)
-              (sleep-for .1)
-              (setq overleaf--websocket nil)
-              (overleaf-connect))))))))
+            (overleaf--schedule-reconnect))
+          (overleaf--update-modeline))))))
 
 (defun overleaf--diff-hunks (old-buf new-buf)
   "Return the line hunks turning OLD-BUF into NEW-BUF.
@@ -726,8 +808,8 @@ in BSD and GNU diff.  Widen both buffers for the duration of the merge."
               ;; `overleaf--resolve-conflicts' only writes the backup once the
               ;; user answers its (async) ediff prompt, so without this, a
               ;; declined or missed prompt would lose the local edits for good.
-              (overleaf--save-local-backup local-text)
-              (overleaf--message "Local changes differ from server, backed up to %s" (overleaf--local-backup-file)))
+              (overleaf--message "Local changes differ from server, backed up to %s"
+                                 (overleaf--save-local-backup local-text)))
             ;; The buffer is about to be torn down and rebuilt from
             ;; SERVER-TEXT, which makes any undo history recorded so far
             ;; meaningless (its entries reference positions in a buffer
@@ -736,6 +818,14 @@ in BSD and GNU diff.  Widen both buffers for the duration of the merge."
             ;; re-records the user's own pending edits, that fresh,
             ;; position-accurate entry survives and stays undoable.
             (setq buffer-undo-list nil)
+            (overleaf--cancel-connection-attempt)
+            (setq overleaf--reconnect-delay 1
+                  overleaf--last-change-type nil
+                  overleaf--deletion-buffer ""
+                  overleaf--edit-queue nil
+                  overleaf--edits-in-flight nil
+                  overleaf--history nil
+                  overleaf--recent-updates nil)
             (overleaf--reset-buffer-to server-text)
             (setq-local overleaf--last-good-state server-text)
             (cond
@@ -802,6 +892,11 @@ in BSD and GNU diff.  Widen both buffers for the duration of the merge."
                       :publicId))
          (unwind-protect
              (unless overleaf-document-id
+               ;; User input has no network deadline.  Start a fresh download
+               ;; watchdog after selection, if this socket still owns the buffer.
+               (when (timerp overleaf--connection-timeout)
+                 (cancel-timer overleaf--connection-timeout))
+               (setq overleaf--connection-timeout nil)
                (let* ((root
                        (overleaf--pget
                         (car (plist-get message :args))
@@ -814,10 +909,18 @@ in BSD and GNU diff.  Widen both buffers for the duration of the merge."
                               "Select file: "
                               collection))))
 
-           (if overleaf-document-id
-               (websocket-send-text ws (format "5:2+::{\"name\":\"joinDoc\",\"args\":[\"%s\",{\"encodeRanges\":true}]}" overleaf-document-id))
-             (overleaf--warn "Invalid document id %S" overleaf-document-id)
-             (overleaf-disconnect))))
+           (when (eq ws overleaf--websocket)
+             (if overleaf-document-id
+                 (progn
+                   (when overleaf--connection-token
+                     (when (timerp overleaf--connection-timeout)
+                       (cancel-timer overleaf--connection-timeout))
+                     (setq overleaf--connection-timeout
+                           (run-with-timer 30 nil #'overleaf--connection-failed
+                                           (current-buffer) overleaf--connection-token)))
+                   (websocket-send-text ws (format "5:2+::{\"name\":\"joinDoc\",\"args\":[\"%s\",{\"encodeRanges\":true}]}" overleaf-document-id)))
+               (overleaf--warn "Invalid document id %S" overleaf-document-id)
+               (overleaf-disconnect)))))
         ("serverPing"
          (overleaf--debug "Received Ping -> PONG")
          (let ((res (concat id ":::" (json-encode `(:name "clientPong" :args ,(plist-get message :args))))))
@@ -1469,10 +1572,8 @@ leaving it stuck open.  Returns BODY's value."
 (defvar-local overleaf--before-change "")
 (defvar-local overleaf--before-change-begin -1)
 (defvar-local overleaf--before-change-end -1)
-(defvar-local overleaf--last-change-type nil)
 (defvar-local overleaf--last-change-begin 0)
 (defvar-local overleaf--last-change-end 0)
-(defvar-local overleaf--deletion-buffer "")
 (defvar-local overleaf--change-context nil)
 (defvar-local overleaf--buffer-before-change nil)
 
@@ -1602,7 +1703,7 @@ Mainly used to detect switchover between deletion and insertion."
       (with-current-buffer buffer
         (overleaf-queue-pending-edit)
         (overleaf--send-position-update)
-        (when (and overleaf--websocket (websocket-openp overleaf--websocket) overleaf--edit-queue)
+        (when (and (overleaf--connected-p) overleaf--edit-queue)
           (let ((buf-string (overleaf--buffer-string (point-min) (point-max)))
                 (next-version (1+ overleaf--doc-version))
                 (edits (mapcar #'copy-sequence overleaf--edit-queue))
@@ -1656,7 +1757,7 @@ See `overleaf--before-change-function' and `overleaf--after-change-function'."
   (let ((overleaf--buffer (or buffer overleaf--buffer)))
     (when overleaf--buffer
       (with-current-buffer overleaf--buffer
-        (when (and overleaf--last-change-type (websocket-openp overleaf--websocket))
+        (when overleaf--last-change-type
           (overleaf--debug "======> %s %i %i %s" overleaf--last-change-type overleaf--last-change-begin (point) overleaf--deletion-buffer)
           (pcase overleaf--last-change-type
             (:d
@@ -2129,11 +2230,9 @@ Optionally prompt for the overleaf server URL."
 (defun overleaf--capture-reconnect-state ()
   "Capture pending local edits before they are cleared by reconnecting.
 
-`overleaf-connect' unconditionally wipes `overleaf--edit-queue' and
-`overleaf--edits-in-flight' before it even opens the new websocket, so
-without this, edits still pending at the time of a forced reconnect
-\(hash mismatch, version gap, `otUpdateError') would only be
-recoverable via the manual ediff/backup path.  Paired with
+Edit queues remain intact across failed connection attempts.  Capture
+both queued and in-flight edits before a successful download replaces
+the buffer, including edits made while waiting for a retry.  Paired with
 `overleaf--reconnect-base-text', `overleaf--handle-initial-load' uses
 this to replay the edits automatically when it is safe to do so."
   ;; Include the edit still being coalesced (not yet in the queue).
@@ -2145,84 +2244,102 @@ this to replay the edits automatically when it is safe to do so."
                           overleaf--edits-in-flight)
                (copy-sequence overleaf--edit-queue))))
 
+(defun overleaf--connection-request (buffer token url cookies then)
+  "Request URL asynchronously for BUFFER and TOKEN, using COOKIES and THEN."
+  (setq overleaf--http-process
+        (plz 'get url :as 'response :noquery t :connect-timeout 5 :timeout 15
+          :headers `(("Cookie" . ,cookies) ("Origin" . ,(overleaf--url)))
+          :then
+          (lambda (response)
+            (when (buffer-live-p buffer)
+              (with-current-buffer buffer
+                (when (eq token overleaf--connection-token)
+                  (setq overleaf--http-process nil)
+                  (condition-case nil
+                      (funcall then response)
+                    (error (overleaf--connection-failed buffer token)))))))
+          :else
+          (lambda (err)
+            (let* ((response (plz-error-response err))
+                   (status (and response (plz-response-status response))))
+              (overleaf--connection-failed
+               buffer token
+               (when (and status (<= 400 status) (< status 500)
+                          (not (memq status '(408 429))))
+                 (format "HTTP %s: check login/project access, then reconnect with overleaf-connect."
+                         status))))))))
+
+(defun overleaf--start-connection ()
+  "Begin an asynchronous connection, retaining edits until download succeeds."
+  (let ((buffer (current-buffer))
+        (token (list 'overleaf-connection)))
+    (setq overleaf--connection-token token)
+    (condition-case err
+        (let ((cookies (overleaf--get-cookies)))
+          (overleaf--capture-reconnect-state)
+          ;; Edits are allowed while waiting for a retry.  Freeze only during
+          ;; negotiation/download so the captured replay remains consistent.
+          (setq buffer-read-only t
+                overleaf--doc-version -2)
+          (setq overleaf--connection-timeout
+                (run-with-timer 30 nil #'overleaf--connection-failed buffer token))
+          (overleaf--connection-request
+           buffer token (format "%s/socket.io/socket.io.js" (overleaf--url)) cookies
+           (lambda (response)
+             (let* ((header (alist-get 'set-cookie (plz-response-headers response)))
+                    (gclb (and header
+                               (save-match-data
+                                 (and (string-match "\\(GCLB=.*?\\);" header)
+                                      (match-string 1 header)))))
+                    (full-cookies (if gclb (concat cookies "; " gclb) cookies)))
+               (overleaf--connection-request
+                buffer token
+                (format "%s/socket.io/1/?projectId=%s&esh=1&ssp=1"
+                        (overleaf--url) overleaf-project-id)
+                full-cookies
+                (lambda (handshake)
+                  (let ((ws-id (car (string-split (plz-response-body handshake) ":"))))
+                    (unless (and ws-id (string-match-p "\\`[[:alnum:]_-]+\\'" ws-id))
+                      (error "Invalid Socket.IO handshake"))
+                    (setq overleaf--user-positions (make-hash-table :test #'equal)
+                          overleaf--doc-version -2
+                          overleaf--user-id ""
+                          overleaf--receiving nil
+                          overleaf--sequence-id 2)
+                    (setq overleaf--websocket
+                          (websocket-open
+                           (replace-regexp-in-string
+                            "\\`http" "ws"
+                            (format "%s/socket.io/1/websocket/%s?projectId=%s&esh=1&ssp=1"
+                                    (overleaf--url) ws-id overleaf-project-id))
+                           :on-message #'overleaf--on-message
+                           :on-close #'overleaf--on-close
+                           :on-open #'overleaf--on-open
+                           :nowait t
+                           :custom-header-alist `(("Cookie" . ,full-cookies)
+                                                  ("Origin" . ,(overleaf--url)))))
+                    (puthash overleaf--websocket buffer overleaf--ws->buffer-table)
+                    (overleaf--update-modeline)))))))
+          (overleaf--update-modeline))
+      (user-error (overleaf--connection-failed buffer token (error-message-string err)))
+      (error (overleaf--connection-failed buffer token)))))
+
 ;;;###autoload
 (defun overleaf-connect ()
-  "Connect current buffer to overleaf.
-
-Requires `overleaf-cookies' to be set.  Prompts for the
-`overleaf-project-id'.  The `overleaf-document-id' is prompted for
-automatically.  Both these variables will be saved to the buffer."
+  "Connect current buffer to Overleaf asynchronously.
+Network failures retry with backoff; `overleaf-disconnect' cancels retries.
+Requires `overleaf-cookies'.  Prompt for project/document when needed."
   (interactive)
-
-  (overleaf--capture-reconnect-state)
   (overleaf-mode t)
   (overleaf-disconnect)
-  (if overleaf-cookies
-      (let ((overleaf--buffer (current-buffer)))
-        (with-current-buffer overleaf--buffer
-          (unless overleaf-url
-            (setq-local overleaf-url (read-string "Overleaf URL: " (overleaf--url))))
-          (if overleaf-project-id
-              (let* ((cookies (overleaf--get-cookies))
-                     (response-cookie
-                      (plz 'get (format "%s/socket.io/socket.io.js" (overleaf--url))
-                        :as 'response
-                        :headers `(("Cookie" . ,cookies)
-                                   ("Origin" . ,(overleaf--url)))))
-
-
-                     ;; this only seems to be necessary on the overleaf.com instance
-                     (gclb-cookie
-                      (let ((cookie (alist-get 'set-cookie (plz-response-headers response-cookie))))
-                        (when cookie (save-match-data
-                                       (string-match "\\(GCLB=.*?\\);" cookie)
-                                       (match-string 1 cookie)))))
-                     (full-cookies (format "%s; %s" cookies gclb-cookie))
-
-                     (response
-                      (plz 'get (format "%s/socket.io/1/?projectId=%s&esh=1&ssp=1" (overleaf--url) overleaf-project-id)
-                        :as 'response
-                        :headers `(("Cookie" . ,full-cookies)
-                                   ("Origin" . ,(overleaf--url)))))
-                     (ws-id
-                      (car (string-split
-                            (plz-response-body response) ":"))))
-
-                (overleaf--debug "Connecting %s %s" overleaf-project-id overleaf-document-id)
-
-                (setq-local overleaf--last-good-state nil)
-                (setq-local overleaf--history '())
-                (setq-local overleaf--recent-updates '())
-                (setq-local overleaf--last-change-type nil)
-                (setq-local overleaf--deletion-buffer "")
-                (setq-local overleaf--edit-queue '())
-                (setq-local overleaf--edits-in-flight nil)
-                (setq-local overleaf--user-positions (make-hash-table :test #'equal))
-                (setq-local buffer-read-only t)
-                (setq-local overleaf--doc-version -2)
-                (setq-local overleaf--user-id "")
-                (setq-local overleaf--receiving nil)
-
-                ;; magic value, don't ask me why
-                (setq-local overleaf--sequence-id 2)
-
-                (setq-local overleaf--websocket
-                            (websocket-open
-                             (replace-regexp-in-string
-                              "http" "ws"
-                              (replace-regexp-in-string
-                               "https" "wss"
-                               (format "%s/socket.io/1/websocket/%s?projectId=%s&esh=1&ssp=1"
-                                       (overleaf--url) ws-id overleaf-project-id)))
-                             :on-message #'overleaf--on-message
-                             :on-close #'overleaf--on-close
-                             :on-open #'overleaf--on-open
-                             :custom-header-alist `(("Cookie" . ,full-cookies)
-                                                    ("Origin" . ,(overleaf--url)))))
-                (puthash overleaf--websocket overleaf--buffer overleaf--ws->buffer-table)
-                (overleaf--update-modeline))
-            (overleaf-find-file (overleaf--url)))))
-    (error "Please set `overleaf-cookies'")))
+  (unless overleaf-cookies (user-error "Please set `overleaf-cookies'"))
+  (unless overleaf-url
+    (setq-local overleaf-url (read-string "Overleaf URL: " (overleaf--url))))
+  (if overleaf-project-id
+      (progn
+        (setq overleaf--reconnect-delay 1)
+        (overleaf--start-connection))
+    (overleaf-find-file (overleaf--url))))
 
 
 (defun overleaf--ancestor-file ()
@@ -2247,9 +2364,15 @@ automatically.  Both these variables will be saved to the buffer."
             ".overleaf-local-backup")))
 
 (defun overleaf--save-local-backup (text)
-  "Save TEXT as the local overleaf backup."
-  (when-let ((backup (overleaf--local-backup-file)))
-    (write-region text nil backup nil 'silent)))
+  "Save TEXT before replacing the document and return the backup location.
+For an unnamed document, retain a separate buffer even if Ediff is declined."
+  (if-let* ((backup (overleaf--local-backup-file)))
+      (progn (write-region text nil backup nil 'silent) backup)
+    (let ((backup (generate-new-buffer "*overleaf-local-backup*")))
+      (with-current-buffer backup
+        (insert text)
+        (setq-local buffer-offer-save t))
+      (buffer-name backup))))
 
 (defun overleaf--save-ancestor ()
   "Save the current buffer state as the overleaf ancestor."
@@ -2349,26 +2472,16 @@ automatically.  Both these variables will be saved to the buffer."
 
 ;;;###autoload
 (defun overleaf-disconnect ()
-  "Disconnect from overleaf."
+  "Disconnect from Overleaf and cancel retries, retaining local edit state."
   (interactive)
-  (when (and (boundp 'overleaf--websocket) overleaf--websocket)
-    (let ((ws overleaf--websocket))
-      (overleaf--message "Disconnecting")
-      (when overleaf--user-positions
-        (maphash
-         (lambda (_ overlay)
-           (delete-overlay overlay))
-         overleaf--user-positions))
-      (setq-local overleaf--force-close t)
-      (setq-local overleaf--edit-queue '())
-      (websocket-close ws)
-      (when overleaf-auto-save
-        (overleaf--save-buffer))
-      (overleaf--save-ancestor)
-      (setq-local overleaf--force-close nil)
-      (remhash ws overleaf--ws->buffer-table)
-      (setq-local overleaf--websocket nil)
-      (overleaf--update-modeline))))
+  (overleaf--cancel-reconnect)
+  (let ((was-connected overleaf--websocket))
+    (overleaf--close-transport)
+    (setq buffer-read-only nil)
+    (when was-connected
+      (when overleaf-auto-save (overleaf--save-buffer))
+      (overleaf--save-ancestor)))
+  (overleaf--update-modeline))
 
 (defun overleaf--mode-line-item (text &rest help-lines)
   "Return a mode-line item diplaying TEXT having a tooltip with HELP-LINES.
@@ -2403,7 +2516,12 @@ to the default tooltip text."
          (if overleaf-track-changes
              (overleaf--mode-line-item " 󰑋" "track-changes: on")
            ""))
-      (overleaf--mode-line-item (if overleaf-use-nerdfont "󰌸" "X") "not connected"))
+      (cond
+       (overleaf--connection-token
+        (overleaf--mode-line-item "..." "connecting; local edits retained"))
+       (overleaf--reconnect-timer
+        (overleaf--mode-line-item "retry" "offline; automatic reconnect pending"))
+       (t (overleaf--mode-line-item (if overleaf-use-nerdfont "󰌸" "X") "not connected"))))
     (overleaf--mode-line-item ")")))
   (force-mode-line-update t))
 
