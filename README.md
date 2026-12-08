@@ -12,6 +12,33 @@ live-edit $\LaTeX{}$ files on [overleaf](https://github.com/overleaf/overleaf). 
 
 _Note that active development happens on the `dev` branch._ Changes are rebased into `main` if they're unlikely to break things too badly. If you want to use the most "stable" version, the tagged versions (c.f. MELPA stable) are the place to go.
 
+## Fork fixes and tests
+
+This fork fixes three synchronization issues in upstream revision
+`51e061fb47333e4f4f64b4461c1eebd672a8de63`:
+
+- Merge results use Emacs' `replace-buffer-contents`, preserving edit hooks
+  without depending on BSD/GNU zero-context diff coordinates.
+- Socket.IO messages split only their header, so literal `:::` in text is safe.
+- Concurrent text operations handle split and overlapping deletions, sequential
+  edits, and in-flight edits with Overleaf's client-left insertion ordering.
+  Hashes from server-rebased updates are not compared against the merged document:
+  Overleaf forwards the sender's pre-rebase hash. Contiguous updates still verify it.
+  Empty remote operations remain distinct from acknowledgments of local edits.
+
+The ERT suite includes randomized convergence and pending/in-flight operations,
+merge-hook replay, protocol parsing, undo, backups, and a local WebSocket test.
+With the package dependencies installed, run from this checkout:
+
+```sh
+emacs -Q --batch --eval '(progn (require (quote package)) (package-initialize))' \
+  -L . -l test/overleaf-tests.el -f ert-run-tests-batch-and-exit
+```
+
+These tests do not authenticate or modify any Overleaf projects. Live validation
+also covered Chinese text, literal `:::`, overlapping queued edits, simultaneous
+in-flight edits, reconnect, and restoration of the test document.
+
 ## Demo
 ![demo](assets/demo.gif)
 

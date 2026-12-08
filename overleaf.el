@@ -649,36 +649,18 @@ whose COUNT is 0 names the line *before* the (empty) range."
       (cons beg (point)))))
 
 (defun overleaf--sync-surgically (source-buf target-buf)
-  "Make TARGET-BUF's text equal to SOURCE-BUF's with minimal line edits.
-Hunks are applied bottom-up straight from the diff's line numbers, so
-earlier hunks never shift later ones and no fuzzy text search is
-needed.  Each hunk is an ordinary delete+insert in TARGET-BUF, so the
-usual change hooks turn it into Overleaf OT operations."
-  (let ((hunks (overleaf--diff-hunks target-buf source-buf)))
-    (with-current-buffer target-buf
-      (save-excursion
-        (save-restriction
-          (widen)
-          (let ((inhibit-read-only t))
-            (dolist (hunk (reverse hunks))
-              (pcase-let* ((`(,old-start ,old-count ,new-start ,new-count) hunk)
-                           (`(,beg . ,end) (overleaf--line-range old-start old-count))
-                           (new-text
-                            (with-current-buffer source-buf
-                              (save-restriction
-                                (widen)
-                                (pcase-let ((`(,b . ,e) (overleaf--line-range new-start new-count)))
-                                  (buffer-substring-no-properties b e))))))
-                (unless (string= new-text (buffer-substring-no-properties beg end))
-                  (goto-char beg)
-                  (delete-region beg end)
-                  (insert new-text))))))))
-    ;; Safety net: should never trigger, but never leave the buffers silently out of sync.
-    (unless (string= (with-current-buffer source-buf
-                       (save-restriction (widen) (buffer-substring-no-properties (point-min) (point-max))))
-                     (with-current-buffer target-buf
-                       (save-restriction (widen) (buffer-substring-no-properties (point-min) (point-max)))))
-      (overleaf--message "Warning: merge result could not be synced exactly to the Overleaf buffer"))))
+  "Copy SOURCE-BUF into TARGET-BUF, preserving unchanged text and change hooks.
+Use Emacs' diff engine, avoiding incompatible zero-context hunk coordinates
+in BSD and GNU diff.  Widen both buffers for the duration of the merge."
+  (unless (eq source-buf target-buf)
+    (with-current-buffer source-buf
+      (save-restriction
+        (widen)
+        (with-current-buffer target-buf
+          (save-restriction
+            (widen)
+            (let ((inhibit-read-only t))
+              (replace-buffer-contents source-buf))))))))
 
 (defun overleaf--handle-pong (ws)
   "Respond to a heart-beat message from WS."
@@ -839,19 +821,23 @@ usual change hooks turn it into Overleaf OT operations."
                    (overleaf--is-overleaf-change t)
                    (edits (plist-get args :op)))
                (overleaf--debug "%S Got update with version %s->%s (buffer version %s) %S" (buffer-name) last-version version overleaf--doc-version message)
-               (overleaf--apply-changes edits version last-version hash)))
+               (overleaf--apply-changes edits version last-version hash
+                                       (plist-member args :op))))
            (overleaf--send-position-update)))))))
 
 (defun overleaf--parse-message (ws message)
-  "Parse a message MESSAGE from overleaf, responding by writing to WS."
+  "Parse a Socket.IO MESSAGE without splitting delimiters inside its payload."
   (with-current-buffer overleaf--buffer
     (setq-local overleaf--receiving t)
     (unwind-protect
-        (pcase-let ((`(,id ,message-raw) (string-split message ":::")))
-          (pcase id
-            ("2::" (overleaf--handle-pong ws))
-            ("6"   (overleaf--handle-initial-load ws message))
-            ("5"   (overleaf--handle-event ws id message-raw))))
+        (cond
+         ((equal message "2::") (overleaf--handle-pong ws))
+         ((string-match "\\`\\([0-9]+\\):[^:]*:[^:]*:" message)
+          (let ((id (match-string 1 message))
+                (payload (substring message (match-end 0))))
+            (pcase id
+              ("6" (overleaf--handle-initial-load ws message))
+              ("5" (overleaf--handle-event ws id payload))))))
       (setq-local overleaf--receiving nil))))
 
 (defun overleaf--get-files (folder &optional parent)
@@ -998,32 +984,82 @@ Re-connect if this is not the case."
     (setq-local buffer-read-only t)
     (overleaf-connect)))
 
+(defun overleaf--transform-component (op other side)
+  "Transform OP against concurrent OTHER; SIDE resolves equal-position inserts.
+Return a list: an overlapping deletion can split or disappear.  Inputs
+are never mutated.  SIDE is `left' when OP wins an insertion tie."
+  (let* ((p (plist-get op :p)) (q (plist-get other :p))
+         (i (plist-get op :i)) (d (plist-get op :d))
+         (oi (plist-get other :i)) (od (plist-get other :d)))
+    (cond
+     ((not (or oi od)) (list (copy-sequence op)))
+     ((not (or i d))
+      (let ((copy (copy-sequence op)))
+        (plist-put copy :p (1- (overleaf--transform-point (1+ p) (list other))))
+        (list copy)))
+     (i
+      (list
+       (list :p (if oi
+                    (if (or (< q p) (and (= q p) (eq side 'right)))
+                        (+ p (length oi)) p)
+                  (- p (min (length od) (max 0 (- p q)))))
+             :i i)))
+     (oi
+      (cond
+       ((<= q p) (list (list :p (+ p (length oi)) :d d)))
+       ((>= q (+ p (length d))) (list (copy-sequence op)))
+       (t (list (list :p p :d (substring d 0 (- q p)))
+                (list :p (+ p (length oi)) :d (substring d (- q p)))))))
+     (t
+      (let* ((end (+ p (length d))) (other-end (+ q (length od)))
+             (start-overlap (max p q)) (end-overlap (min end other-end)))
+        (when (< start-overlap end-overlap)
+          (unless (equal (substring d (- start-overlap p) (- end-overlap p))
+                         (substring od (- start-overlap q) (- end-overlap q)))
+            (error "Overleaf: concurrent deletions disagree about shared text")))
+        (let ((remaining (concat (substring d 0 (min (length d) (max 0 (- q p))))
+                                 (substring d (min (length d) (max 0 (- other-end p)))))))
+          (unless (string-empty-p remaining)
+            (list (list :p (- p (min (length od) (max 0 (- p q))))
+                        :d remaining)))))))))
+
+(defun overleaf--transform-pair (left right)
+  "Return (LEFT-AFTER-RIGHT RIGHT-AFTER-LEFT) for sequential text operations.
+LEFT wins equal-position insertion ties.  Transform both paths from their
+common base, including split deletions, without mutating either input."
+  (let ((left (mapcar #'copy-sequence left))
+        (right-result nil))
+    (dolist (r right)
+      (let ((rs (list (copy-sequence r))) (ls left) (next-left nil))
+        (while ls
+          (cond
+           ((null rs)
+            (setq next-left (nconc next-left ls) ls nil))
+           ((null (cdr rs))
+            (let ((l (pop ls)) (r1 (car rs)))
+              (setq next-left
+                    (nconc next-left (overleaf--transform-component l r1 'left)))
+              (setq rs (overleaf--transform-component r1 l 'right))))
+           (t
+            (pcase-let ((`(,new-left ,new-right) (overleaf--transform-pair ls rs)))
+              (setq next-left (nconc next-left new-left)
+                    rs new-right ls nil)))))
+        (setq left next-left right-result (nconc right-result rs))))
+    (list left right-result)))
+
 (defun overleaf--transform-edits (edits history-edits)
-  "Transform EDITS to new positions by HISTORY-EDITS that came after the EDITS."
-  (dolist (history-op history-edits)
-    (let ((hp (plist-get history-op :p))
-          (hi (plist-get history-op :i))
-          (hd (plist-get history-op :d)))
-      (setq edits
-            (mapcar
-             (lambda (op)
-               (let ((p (plist-get op :p)))
-                 (cond
-                  (hi ; History Insert
-                   (when (<= hp p)
-                     (plist-put op :p (+ p (length hi)))))
-                  (hd ; History Delete
-                   (let ((hl (length hd)))
-                     (when (>= p hp)
-                       (plist-put op :p (max hp (- p hl)))))))
-                 op))
-             edits))))
-  edits)
+  "Rebase EDITS onto HISTORY-EDITS using Overleaf's client-left tie rule."
+  (car (overleaf--transform-pair edits history-edits)))
 
 (defun overleaf--transform-point (pos edits)
-  "Transform the 1-indexed buffer position POS through EDITS.
-EDITS uses the same 0-indexed `:p' positions as `overleaf--transform-edits'."
-  (1+ (plist-get (car (overleaf--transform-edits (list (list :p (1- pos))) edits)) :p)))
+  "Move 1-based POS through sequential EDITS, following inserted text."
+  (let ((p (1- pos)))
+    (dolist (op edits)
+      (let ((q (plist-get op :p)) (i (plist-get op :i)) (d (plist-get op :d)))
+        (setq p (if i
+                    (if (<= q p) (+ p (length i)) p)
+                  (- p (min (length d) (max 0 (- p q))))))))
+    (1+ p)))
 
 (defun overleaf--invert-point (pos edits)
   "Map the 1-indexed buffer position POS backward through EDITS.
@@ -1050,16 +1086,17 @@ for deletions."
                (t p)))))
     (1+ p)))
 
-(defun overleaf--apply-changes (edits version last-version hash)
+(defun overleaf--apply-changes (edits version last-version hash &optional remote-p)
   "Apply change EDITS  from version LAST-VERSION to VERSION to have the hash HASH.
 
 If there are some updates to the buffer that haven't yet been
 acknowledged by overleaf or even haven't yet been sent we have to replay
-them on top of the changes received from overleaf in the meantime."
+them on top of the changes received from overleaf in the meantime.
+REMOTE-P distinguishes a remote empty operation from our own acknowledgment."
   (overleaf--debug "VERSION: %S -> %S Current: %S Edits: %S In flight: %S" last-version version overleaf--doc-version edits overleaf--edits-in-flight)
   (overleaf-queue-pending-edit)
   (let ((overleaf--is-overleaf-change t))
-    (if (and overleaf--edits-in-flight (not edits))
+    (if (and overleaf--edits-in-flight (not edits) (not remote-p))
         (progn
           (let ((update (pop overleaf--edits-in-flight)))
             (overleaf--debug "%S ACK received for version %s (expected %s)"
@@ -1070,7 +1107,7 @@ them on top of the changes received from overleaf in the meantime."
             (overleaf--push-to-history version (overleaf--buffer-string))
             (overleaf--set-version version)))
 
-      (when edits
+      (when (or edits remote-p)
         ;; Track the point exactly through every buffer mutation below
         ;; (using the edits as *actually* applied, not just their nominal
         ;; positions) instead of re-finding it via a text search, which
@@ -1101,15 +1138,30 @@ them on top of the changes received from overleaf in the meantime."
                     (setq buffer-undo-list nil)
                     (overleaf--reset-buffer-to overleaf--buffer-before-edit-queue))
 
-                  (when (and edits overleaf--edits-in-flight)
-                    (let ((all-in-flight (cl-mapcan (lambda (u) (copy-sequence (overleaf--update-edits u)))
-                                                    overleaf--edits-in-flight)))
-                      (setq edits (overleaf--transform-edits edits all-in-flight))))
+                  ;; Overleaf transforms incoming client ops on the left.
+                  ;; Pending local edits therefore win insertion ties.
+                  ;; Transform both sides against the same base, once per
+                  ;; in-flight update; using
+                  ;; the already-transformed remote edit a second time moves
+                  ;; pending local edits twice.
+                  (dolist (update overleaf--edits-in-flight)
+                    (pcase-let ((`(,local ,remote)
+                                 (overleaf--transform-pair
+                                  (overleaf--update-edits update) edits)))
+                      (setq edits remote)
+                      (setf (overleaf--update-edits update) local)))
 
                   (let ((applied (overleaf--apply-changes-internal edits)))
                     (setq saved-point (overleaf--transform-point saved-point applied))
                     (overleaf--set-version version)
-                    (when (and hash (not overleaf--edits-in-flight)) (overleaf--verify-buffer hash))
+                    ;; Overleaf forwards the sender's hash unchanged even
+                    ;; when its server rebases the operation.  Such a hash
+                    ;; describes the sender's old branch, not this document.
+                    ;; Only contiguous, untransformed updates are comparable.
+                    (when (and hash (not overleaf--edits-in-flight)
+                               (integerp last-version)
+                               (= last-version (1- version)))
+                      (overleaf--verify-buffer hash))
                     (overleaf--push-to-history version)
                     (overleaf--push-to-recent-updates
                      (make-overleaf--update
@@ -1124,13 +1176,11 @@ them on top of the changes received from overleaf in the meantime."
                       ;; are rewound above) -- their text is already sitting in the
                       ;; buffer from when the user typed it, and EDITS was already
                       ;; transformed against it before being applied above.  So this
-                      ;; only needs to update the recorded position for each pending
-                      ;; update (for later bookkeeping/resends); re-applying it here
-                      ;; too would insert its text a second time.
-                      (overleaf--debug "updating in-flight edit positions")
+                      ;; only needs to update the buffer snapshot.  Positions
+                      ;; were transformed above; replaying the text here would
+                      ;; insert it a second time.
+                      (overleaf--debug "updating in-flight buffer snapshots")
                       (dolist (update overleaf--edits-in-flight)
-                        (setf (overleaf--update-edits update)
-                              (overleaf--transform-edits (overleaf--update-edits update) edits))
                         (setf (overleaf--update-buffer update) (buffer-string))))
 
                     (if overleaf--edit-queue
