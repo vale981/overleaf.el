@@ -12,6 +12,20 @@ live-edit $\LaTeX{}$ files on [overleaf](https://github.com/overleaf/overleaf). 
 
 _Note that active development happens on the `dev` branch._ Changes are rebased into `main` if they're unlikely to break things too badly. If you want to use the most "stable" version, the tagged versions (c.f. MELPA stable) are the place to go.
 
+## Tests
+
+The ERT suite covers concurrent edit convergence, pending and in-flight
+operations, merge-hook replay, protocol parsing, undo, backups, and a local
+WebSocket roundtrip. With the package dependencies installed, run from this
+checkout:
+
+```sh
+emacs -Q --batch --eval '(progn (require (quote package)) (package-initialize))' \
+  -L . -l test/overleaf-tests.el -f ert-run-tests-batch-and-exit
+```
+
+These tests do not authenticate or modify any Overleaf projects.
+
 ## Demo
 ![demo](assets/demo.gif)
 
@@ -161,6 +175,22 @@ Calling `overleaf-toggle-auto-save` toggles auto-saving the buffer whenever a co
 With `overleaf-goto-cursor` one can jump to the cursor of another user.
 
 Calling `overleaf-browse-project` opens a browser window with the current project.
+
+### Network interruptions
+
+Connections negotiate asynchronously. After a network interruption or laptop
+sleep, reconnect attempts back off from 1 second to at most 60 seconds. The
+modeline shows `retry` while waiting and `...` while connecting. Use
+`overleaf-disconnect` to cancel retries or `overleaf-connect` to retry immediately.
+Expired cookies and non-retryable HTTP access errors require login/access to be
+fixed before reconnecting.
+
+Pending edits survive failed attempts. Editing is possible while waiting for a
+retry; the document is temporarily read-only during connection negotiation and
+download. When the server baseline is unchanged, pending edits replay
+automatically. Otherwise the existing conflict workflow is used. For unnamed
+documents, local text is retained in a separate `*overleaf-local-backup*` buffer
+even if the Ediff prompt is declined; save that buffer to keep it on disk.
 
 ### Nicer modeline icons
 If you have a font with nerd-font symbol support you can set:
