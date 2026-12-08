@@ -680,7 +680,10 @@ in BSD and GNU diff.  Widen both buffers for the duration of the merge."
 (defun overleaf--handle-initial-load (ws message)
   "Handle the initial document load message (ID 6)."
   (save-match-data
-    (when-let* ((doc (progn
+    ;; Type 6 also carries ordinary acknowledgments.  A failed search leaves
+    ;; match data from the Socket.IO header intact; only read captures when
+    ;; this payload actually contains a document and its version.
+    (when-let* ((doc (and
                        (string-match "null,\\(\\[.*?\\]\\),\\([0-9]+\\)" message)
                        (match-string 1 message)))
                 (version (1- (string-to-number (match-string 2 message))))
@@ -708,8 +711,17 @@ in BSD and GNU diff.  Widen both buffers for the duration of the merge."
                                    overleaf--reconnect-base-text
                                    (string= overleaf--reconnect-base-text server-text)
                                    (overleaf--replay-reproduces-p
-                                    server-text overleaf--reconnect-pending-ops local-text))))
-            (unless (or auto-replay (string= local-text server-text))
+                                    server-text overleaf--reconnect-pending-ops local-text)))
+                 ;; A new download buffer has no local document to merge.
+                 ;; An empty visited file or a reconnect can represent an
+                 ;; intentional deletion, so those still need conflict checks.
+                 (fresh-download (and (string-empty-p local-text)
+                                      (not buffer-file-name)
+                                      (not overleaf--reconnect-base-text)
+                                      (not overleaf--reconnect-pending-ops)))
+                 (needs-merge (not (or fresh-download auto-replay
+                                       (string= local-text server-text)))))
+            (when needs-merge
               ;; Back up unconditionally before the destructive reset below:
               ;; `overleaf--resolve-conflicts' only writes the backup once the
               ;; user answers its (async) ediff prompt, so without this, a
@@ -730,7 +742,7 @@ in BSD and GNU diff.  Widen both buffers for the duration of the merge."
              (auto-replay
               (setq-local overleaf--edit-queue (overleaf--apply-changes-internal overleaf--reconnect-pending-ops :record-undo))
               (overleaf--message "Reconnected; replaying %d pending edit(s)" (length overleaf--edit-queue)))
-             ((not (string= local-text server-text))
+             (needs-merge
               (run-with-timer
                0 nil
                #'overleaf--resolve-conflicts
@@ -1795,6 +1807,10 @@ at line ROW and char COLUMN."
 (defun overleaf-goto-cursor ()
   "Go to the cursor position of another user."
   (interactive)
+  (unless (overleaf--connected-p)
+    (user-error "Not connected to Overleaf"))
+  (unless (overleaf--other-users-p)
+    (user-error "No other users edit this document"))
   (when (overleaf--connected-p)
     (let ((choices nil))
       (maphash
@@ -1830,7 +1846,7 @@ Format these according to `overleaf-user-info-template'."
                 `((?n . ,(overlay-get overlay 'name))
                   (?e . ,(overlay-get overlay 'email))
                   (?i . ,id)
-                  (?w . ,(if which-function-mode
+                  (?w . ,(if (bound-and-true-p which-function-mode)
                              (with-current-buffer (overlay-buffer overlay)
                                (save-excursion
                                  (save-restriction
@@ -1847,7 +1863,7 @@ Format these according to `overleaf-user-info-template'."
 
 (cl-defmethod xref-location-line ((l xref-overleaf-location))
   "Return the line number corresponding to the location L."
-  (pcase-let (((cl-struct xref-buffer-location buffer position) l))
+  (pcase-let (((cl-struct xref-overleaf-location buffer position) l))
     (with-current-buffer buffer
       (save-excursion
         (save-restriction
