@@ -372,6 +372,54 @@
       (overleaf-queue-pending-edit (current-buffer))
       (should (equal overleaf--edit-queue '((:p 1 :i "x��y")))))))
 
+(ert-deftest oe-backspace-run-then-unrelated-deletion ()
+  ;; A pending deletion must not absorb a later deletion elsewhere.
+  (cl-letf (((symbol-function 'websocket-openp) (lambda (_) t)))
+    (oe-buffer "abcdefgh"
+      (oe-hooks)
+      (goto-char 5)
+      (dotimes (_ 4) (delete-char -1))
+      (delete-region 2 4)
+      (overleaf-queue-pending-edit (current-buffer))
+      (should (equal (buffer-string) "eh"))
+      (should (equal (oe-strict-apply "abcdefgh" overleaf--edit-queue) "eh")))))
+
+(ert-deftest oe-replacement-sends-only-changed-text ()
+  ;; Re-sending the unchanged 𝑠 would make the server replace it with ��.
+  (cl-letf (((symbol-function 'websocket-openp) (lambda (_) t)))
+    (oe-buffer "1 𝑠 wo"
+      (oe-hooks)
+      (upcase-region (point-min) (point-max))
+      (overleaf-queue-pending-edit (current-buffer))
+      (should (equal (buffer-string) "1 𝑠 WO"))
+      (should (equal overleaf--edit-queue '((:p 4 :d "wo") (:p 4 :i "WO")))))))
+
+(ert-deftest oe-one-update-in-flight ()
+  ;; A second update sent before the first is acknowledged would carry a
+  ;; version the server rebases over our own first update.
+  (cl-letf (((symbol-function 'websocket-openp) (lambda (_) t))
+            ((symbol-function 'overleaf--connected-p) (lambda () t))
+            ((symbol-function 'overleaf--send-position-update) #'ignore)
+            ((symbol-function 'run-at-time)
+             (lambda (_ _ fn &rest args) (apply fn args))))
+    (oe-buffer "abc"
+      (let ((sent nil))
+        (cl-letf (((symbol-function 'websocket-send-text)
+                   (lambda (_ text) (push text sent))))
+          (oe-hooks)
+          (goto-char (point-max))
+          (insert "d")
+          (overleaf--flush-edit-queue (current-buffer))
+          (insert "e")
+          (overleaf--flush-edit-queue (current-buffer))
+          (should (= (length sent) 1))
+          (should (string-match-p "\"v\":1," (car sent)))
+          ;; The server applied it at version 1.
+          (overleaf--apply-changes nil 1 nil nil)
+          (should (= (length sent) 2))
+          (should (string-match-p "\"v\":2," (car sent))))))))
+
+(provide 'overleaf-tests)
 ;;; overleaf-tests.el ends here
 
 (ert-deftest oe-nondocument-ack-does-not-reuse-parser-match-data ()

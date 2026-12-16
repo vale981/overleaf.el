@@ -1282,7 +1282,15 @@ REMOTE-P distinguishes a remote empty operation from our own acknowledgment."
             (setf (overleaf--update-from-version update) (1- version))
             (overleaf--push-to-recent-updates update)
             (overleaf--push-to-history version (overleaf--buffer-string))
-            (overleaf--set-version version)))
+            (overleaf--set-version version)
+            ;; Edits made meanwhile were held back; send them now
+            ;; rather than at the next idle period.
+            (when (or overleaf--edit-queue overleaf--last-change-type)
+              (run-at-time 0 nil
+                           (lambda (buffer)
+                             (when (buffer-live-p buffer)
+                               (overleaf--flush-edit-queue buffer)))
+                           (current-buffer)))))
 
       (when (or edits remote-p)
         ;; Track the point exactly through every buffer mutation below
@@ -1703,24 +1711,47 @@ overleaf."
                     (progn
                       (setq overleaf--last-change-begin overleaf--before-change-begin)
                       (setq-local overleaf--deletion-buffer (concat overleaf--before-change overleaf--deletion-buffer)))
-                  (setq-local overleaf--deletion-buffer (concat overleaf--deletion-buffer overleaf--before-change))
-                  (setq overleaf--last-change-end end))
-                (setq-local overleaf--last-change-begin overleaf--before-change-begin))
+                  (setq-local overleaf--deletion-buffer (concat overleaf--deletion-buffer overleaf--before-change)))
+                ;; A deletion leaves a single point behind; a stale end
+                ;; would make unrelated deletions look adjacent.
+                (setq-local overleaf--last-change-begin overleaf--before-change-begin
+                            overleaf--last-change-end overleaf--before-change-begin))
                (t
                 (overleaf-queue-pending-edit)
-                (let* ((old overleaf--before-change)
-                       (final (let* ((kept-length (- (length old) length))
-                                     (new-length (- end begin))
-                                     (final-length (+ kept-length new-length))
-                                     (final-begin overleaf--before-change-begin)
-                                     (final-end (+ final-begin final-length)))
-                                (overleaf--buffer-string final-begin final-end))))
-                  (overleaf--debug "====> Complicated Change (Replacement): Deleting '%s', Inserting '%s'"
-                                   old final)
-                  (overleaf--queue-edit
-                   `(:p ,(- overleaf--before-change-begin 1) :d ,old))
-                  (overleaf--queue-edit
-                   `(:p ,(- overleaf--before-change-begin 1) :i ,final))))))))))))
+                (overleaf--queue-replacement overleaf--before-change
+                                             overleaf--before-change-begin
+                                             (+ overleaf--before-change-begin
+                                                (- (length overleaf--before-change) length)
+                                                (- end begin))))))))))))
+
+(defun overleaf--common-affix-lengths (a b)
+  "Return (PREFIX . SUFFIX), the common prefix and suffix lengths of A and B.
+The two never overlap in either string."
+  (let* ((n (min (length a) (length b)))
+         (cmp (compare-strings a 0 n b 0 n))
+         (prefix (if (eq cmp t) n (1- (abs cmp))))
+         (suffix 0))
+    (while (and (< (+ prefix suffix) n)
+                (eq (aref a (- (length a) suffix 1))
+                    (aref b (- (length b) suffix 1))))
+      (cl-incf suffix))
+    (cons prefix suffix)))
+
+(defun overleaf--queue-replacement (old begin end)
+  "Queue the replacement of OLD by the buffer text between BEGIN and END.
+Only the changed middle is sent: unchanged text that is sent again
+would come back altered if it holds characters Overleaf replaces."
+  (pcase-let* ((`(,prefix . ,suffix)
+                (overleaf--common-affix-lengths old (overleaf--buffer-string begin end)))
+               (from (+ begin prefix))
+               (to (overleaf--replace-astral from (- end suffix)))
+               (deleted (substring old prefix (- (length old) suffix)))
+               (inserted (overleaf--buffer-string from to)))
+    (overleaf--debug "====> Replacement: deleting %S, inserting %S" deleted inserted)
+    (unless (string-empty-p deleted)
+      (overleaf--queue-edit `(:p ,(1- from) :d ,deleted)))
+    (unless (string-empty-p inserted)
+      (overleaf--queue-edit `(:p ,(1- from) :i ,inserted)))))
 
 (defun overleaf--before-change-function (begin end)
   "Change hook called to signal an impending change between BEGIN and END.
@@ -1766,7 +1797,11 @@ Mainly used to detect switchover between deletion and insertion."
       (with-current-buffer buffer
         (overleaf-queue-pending-edit)
         (overleaf--send-position-update)
-        (when (and (overleaf--connected-p) overleaf--edit-queue)
+        ;; Like ShareJS, keep at most one update in flight.  Overleaf
+        ;; rebases an update over every op after its version, which
+        ;; would include our own unacknowledged predecessor.
+        (when (and (overleaf--connected-p) overleaf--edit-queue
+                   (not overleaf--edits-in-flight))
           (let ((buf-string (overleaf--buffer-string (point-min) (point-max)))
                 (next-version (1+ overleaf--doc-version))
                 (edits (mapcar #'copy-sequence overleaf--edit-queue))
