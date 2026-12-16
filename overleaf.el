@@ -931,11 +931,101 @@ Optionally a PARENT prefix string may be provided."
               (overleaf--get-files folder parent))
             folders))))
 
+(defconst overleaf--astral-regexp "[\U00010000-\U0010FFFF]"
+  "Match characters that take two UTF-16 code units.
+Overleaf measures lengths and positions in UTF-16 code units, Emacs in
+characters.")
+
+(defun overleaf--astral-count (beg end)
+  "Return the number of characters between BEG and END taking two UTF-16 units."
+  (save-excursion
+    (goto-char beg)
+    (let ((count 0))
+      (while (re-search-forward overleaf--astral-regexp end t)
+        (cl-incf count))
+      count)))
+
+(defun overleaf--utf16-length (text)
+  "Return the length of TEXT in UTF-16 code units."
+  (with-temp-buffer
+    (insert text)
+    (+ (length text) (overleaf--astral-count (point-min) (point-max)))))
+
+(defun overleaf--utf16-to-char-offset (offset)
+  "Return the 0-based character offset of UTF-16 OFFSET in the current buffer."
+  (save-excursion
+    (goto-char (point-min))
+    (let ((extra 0))
+      (while (and (re-search-forward overleaf--astral-regexp nil t)
+                  (< (+ (1- (match-beginning 0)) extra) offset))
+        (cl-incf extra))
+      (- offset extra))))
+
+(defun overleaf--ops-need-utf16-p (ops text)
+  "Return non-nil if OPS or TEXT contain characters outside the BMP."
+  (or (string-match-p overleaf--astral-regexp text)
+      (seq-some (lambda (op)
+                  (string-match-p overleaf--astral-regexp
+                                  (or (plist-get op :i) (plist-get op :d) "")))
+                ops)))
+
+(defun overleaf--text-before-ops (ops text)
+  "Return the text that sequential OPS turned into TEXT."
+  (with-temp-buffer
+    (insert text)
+    (dolist (op (reverse ops))
+      (goto-char (1+ (plist-get op :p)))
+      (when-let* ((i (plist-get op :i))) (delete-char (length i)))
+      (when-let* ((d (plist-get op :d))) (insert d)))
+    (buffer-string)))
+
+(defun overleaf--convert-op-positions (ops base to-utf16)
+  "Return copies of sequential OPS with ``:p`` converted between units.
+
+Args:
+    ops: Operations applying in sequence to ``base``.
+    base: The text the first operation applies to.
+    to-utf16: Non-nil converts character offsets to UTF-16 offsets,
+        nil converts UTF-16 offsets to character offsets."
+  (with-temp-buffer
+    (insert base)
+    (mapcar
+     (lambda (op)
+       (let* ((p (plist-get op :p))
+              (char-p (if to-utf16 p (overleaf--utf16-to-char-offset p)))
+              (new (copy-sequence op)))
+         (plist-put new :p (if to-utf16
+                               (+ p (overleaf--astral-count (point-min) (1+ p)))
+                             char-p))
+         (goto-char (1+ char-p))
+         (when-let* ((d (plist-get op :d))) (delete-char (length d)))
+         (when-let* ((i (plist-get op :i))) (insert i))
+         new))
+     ops)))
+
+(defun overleaf--ops-to-utf16 (ops text)
+  "Convert OPS, which turned some base text into TEXT, to UTF-16 positions."
+  (if (overleaf--ops-need-utf16-p ops text)
+      (overleaf--convert-op-positions ops (overleaf--text-before-ops ops text) t)
+    ops))
+
+(defun overleaf--remote-ops-to-chars (ops)
+  "Convert remote OPS from UTF-16 to character positions.
+OPS apply to the server's text, i.e. the buffer without the in-flight
+and queued local edits."
+  (let ((local (append (cl-mapcan (lambda (u) (copy-sequence (overleaf--update-edits u)))
+                                  overleaf--edits-in-flight)
+                       overleaf--edit-queue))
+        (text (overleaf--buffer-string)))
+    (if (overleaf--ops-need-utf16-p (append ops local) text)
+        (overleaf--convert-op-positions ops (overleaf--text-before-ops local text) nil)
+      ops)))
+
 (defun overleaf--get-hash ()
-  "Get the hash of the overleaf buffer."
+  "Get the hash of the overleaf buffer, as computed by Overleaf's server."
   (with-current-buffer overleaf--buffer
     (let ((buff (overleaf--buffer-string)))
-      (secure-hash 'sha1 (format "blob %i\x00%s" (length buff) buff)))))
+      (secure-hash 'sha1 (format "blob %i\x00%s" (overleaf--utf16-length buff) buff)))))
 
 (defun overleaf--push-to-history (version &optional buffer-string)
   "Push the buffer to the version history.
@@ -1163,6 +1253,7 @@ them on top of the changes received from overleaf in the meantime.
 REMOTE-P distinguishes a remote empty operation from our own acknowledgment."
   (overleaf--debug "VERSION: %S -> %S Current: %S Edits: %S In flight: %S" last-version version overleaf--doc-version edits overleaf--edits-in-flight)
   (overleaf-queue-pending-edit)
+  (setq edits (overleaf--remote-ops-to-chars edits))
   (let ((overleaf--is-overleaf-change t))
     (if (and overleaf--edits-in-flight (not edits) (not remote-p))
         (progn
@@ -1670,7 +1761,7 @@ Mainly used to detect switchover between deletion and insertion."
                      overleaf--sequence-id
                      overleaf-document-id
                      overleaf-document-id
-                     (json-encode (apply #'vector overleaf--edit-queue))
+                     (json-encode (apply #'vector (overleaf--ops-to-utf16 edits buf-string)))
                      (if overleaf-track-changes
                          (format ",\"meta\": {\"tc\":\"%s\"}"
                                  (overleaf--random-hex-string 18))

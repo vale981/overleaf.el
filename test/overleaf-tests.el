@@ -306,6 +306,60 @@
     (should (equal (buffer-string) "aLbc"))
     (should (= overleaf--doc-version 1))))
 
+;;; Characters outside the BMP take two UTF-16 code units in Overleaf.
+
+(ert-deftest oe-astral-hash-uses-utf16-length ()
+  ;; Expected value from Overleaf's ShareJsUpdateManager._computeHash in Node.
+  (oe-buffer "x 𝑠> 0: 𝐽(𝜔) = 𝜋𝐷(𝜔) ⎧ 中\n"
+    (should (equal (overleaf--get-hash) "8eed407cabcd8891f5bcaa50830df08ba47f68a9"))))
+
+(ert-deftest oe-astral-flush-sends-utf16-positions ()
+  (cl-letf (((symbol-function 'websocket-openp) (lambda (_) t))
+            ((symbol-function 'overleaf--connected-p) (lambda () t))
+            ((symbol-function 'overleaf--send-position-update) #'ignore))
+    (oe-buffer "𝑠a𝜔"
+      (let ((sent nil))
+        (cl-letf (((symbol-function 'websocket-send-text) (lambda (_ text) (setq sent text))))
+          (oe-hooks)
+          (goto-char (point-max))
+          (insert "b")
+          (goto-char 3)
+          (delete-char 1)
+          (overleaf--flush-edit-queue (current-buffer)))
+        (should (string-match-p (regexp-quote "\"op\":[{\"p\":5,\"i\":\"b\"},{\"p\":3,\"d\":\"𝜔\"}]")
+                                sent))
+        (should (equal (overleaf--update-edits (car overleaf--edits-in-flight))
+                       '((:p 3 :i "b") (:p 2 :d "𝜔"))))))))
+
+(ert-deftest oe-astral-remote-ops-use-utf16-positions ()
+  (oe-buffer "𝑠abc"
+    (overleaf--apply-changes '((:p 3 :d "b") (:p 4 :i "X")) 1 0 nil t)
+    (should (equal (buffer-string) "𝑠acX"))))
+
+(ert-deftest oe-astral-remote-op-with-inflight-astral-insert ()
+  ;; The server's text is "𝑠a"; our in-flight insert of 𝜔 is not part of it.
+  (oe-buffer "𝜔𝑠a"
+    (setq-local overleaf--edits-in-flight
+                (list (make-overleaf--update :edits '((:p 0 :i "𝜔")))))
+    (overleaf--apply-changes '((:p 3 :i "b")) 1 0 nil t)
+    (should (equal (buffer-string) "𝜔𝑠ab"))))
+
+(ert-deftest oe-astral-position-conversion-roundtrip ()
+  (let ((state (cl-make-random-state 7))
+        (base "a𝑠b𝜔c中\n𝐽"))
+    (dotimes (_ 300)
+      (let* ((ops (oe-random-ops base state))
+             (final (oe-strict-apply base ops))
+             (utf16 (overleaf--ops-to-utf16 ops final))
+             (text base))
+        (cl-loop for op in ops for u in utf16 do
+                 (should (= (plist-get u :p)
+                            (/ (length (encode-coding-string
+                                        (substring text 0 (plist-get op :p)) 'utf-16le))
+                               2)))
+                 (setq text (oe-strict-apply text (list op))))
+        (should (equal (overleaf--convert-op-positions utf16 base nil) ops))))))
+
 ;;; overleaf-tests.el ends here
 
 (ert-deftest oe-nondocument-ack-does-not-reuse-parser-match-data ()
