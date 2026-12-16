@@ -325,9 +325,6 @@ edited from the overleaf interface.   The download URL will then be of the form
   "Is set to t if the current change in the buffer comes from overleaf.
 Used to inhibit the change detection.")
 
-(defvar-local overleaf--force-close nil
-  "If t the connection will not be reestablished upon disconnection.")
-
 (defvar-local overleaf--reconnect-timer nil
   "Timer for the next automatic reconnect, or nil.")
 
@@ -640,7 +637,7 @@ The context window size is configured using `overleaf-context-size'."
 
 (defun overleaf--schedule-reconnect ()
   "Schedule one reconnect with exponential backoff, without blocking Emacs."
-  (unless (or overleaf--force-close overleaf--reconnect-timer)
+  (unless overleaf--reconnect-timer
     (let ((buffer (current-buffer))
           (delay overleaf--reconnect-delay)
           timer)
@@ -683,52 +680,8 @@ If STOP is non-nil, require user action instead of retrying."
           (overleaf--cancel-connection-attempt)
           (overleaf--close-transport)
           (setq buffer-read-only nil)
-          (unless overleaf--force-close
-            (overleaf--schedule-reconnect))
+          (overleaf--schedule-reconnect)
           (overleaf--update-modeline))))))
-
-(defun overleaf--diff-hunks (old-buf new-buf)
-  "Return the line hunks turning OLD-BUF into NEW-BUF.
-Each hunk is a list (OLD-START OLD-COUNT NEW-START NEW-COUNT) as in a
-unified diff header, in ascending order.  As in unified diffs, a START
-whose COUNT is 0 names the line *before* the (empty) range."
-  (let ((old-file (make-temp-file "overleaf-old"))
-        (new-file (make-temp-file "overleaf-new"))
-        (coding-system-for-write 'utf-8-unix)
-        (hunks nil))
-    (unwind-protect
-        (progn
-          (with-current-buffer old-buf
-            (save-restriction (widen) (write-region nil nil old-file nil 'silent)))
-          (with-current-buffer new-buf
-            (save-restriction (widen) (write-region nil nil new-file nil 'silent)))
-          (with-temp-buffer
-            (let ((status (call-process diff-command nil t nil
-                                        "-U0" "-a" old-file new-file)))
-              (unless (memq status '(0 1))
-                (error "Overleaf: diff failed (exit %s): %s" status (buffer-string))))
-            (goto-char (point-min))
-            (while (re-search-forward
-                    "^@@ -\\([0-9]+\\)\\(?:,\\([0-9]+\\)\\)? \\+\\([0-9]+\\)\\(?:,\\([0-9]+\\)\\)? @@"
-                    nil t)
-              (push (list (string-to-number (match-string 1))
-                          (if (match-string 2) (string-to-number (match-string 2)) 1)
-                          (string-to-number (match-string 3))
-                          (if (match-string 4) (string-to-number (match-string 4)) 1))
-                    hunks))))
-      (delete-file old-file)
-      (delete-file new-file))
-    (nreverse hunks)))
-
-(defun overleaf--line-range (start count)
-  "Return (BEG . END) for COUNT lines from unified-diff line START in current buffer."
-  (save-excursion
-    (goto-char (point-min))
-    ;; With COUNT = 0, START is the line preceding the empty range.
-    (forward-line (if (zerop count) start (1- start)))
-    (let ((beg (point)))
-      (forward-line count)
-      (cons beg (point)))))
 
 (defun overleaf--sync-surgically (source-buf target-buf)
   "Copy SOURCE-BUF into TARGET-BUF, preserving unchanged text and change hooks.
@@ -1912,26 +1865,25 @@ at line ROW and char COLUMN."
     (user-error "Not connected to Overleaf"))
   (unless (overleaf--other-users-p)
     (user-error "No other users edit this document"))
-  (when (overleaf--connected-p)
-    (let ((choices nil))
-      (maphash
-       (lambda (id overlay)
-         (setq choices
-               (cl-pushnew `(:fields
-                             (,(overlay-get overlay 'name)
-                              ,(overlay-get overlay 'email)
-                              ,(overlay-get overlay 'id))
-                             :data ,id
-                             :propertize
-                             (face
-                              (:foreground ,(overlay-get overlay 'color))))
-                           choices)))
-       overleaf--user-positions)
-      (goto-char
-       (overlay-start
-        (gethash
-         (overleaf--completing-read "User: " choices)
-         overleaf--user-positions))))))
+  (let ((choices nil))
+    (maphash
+     (lambda (id overlay)
+       (setq choices
+             (cl-pushnew `(:fields
+                           (,(overlay-get overlay 'name)
+                            ,(overlay-get overlay 'email)
+                            ,(overlay-get overlay 'id))
+                           :data ,id
+                           :propertize
+                           (face
+                            (:foreground ,(overlay-get overlay 'color))))
+                         choices)))
+     overleaf--user-positions)
+    (goto-char
+     (overlay-start
+      (gethash
+       (overleaf--completing-read "User: " choices)
+       overleaf--user-positions)))))
 
 (defun overleaf--other-users-p ()
   "Return non-nil if there are active remote users.
