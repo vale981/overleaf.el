@@ -2119,9 +2119,8 @@ driver must be installed and on `exec-path'."
     (read-string "Overleaf URL: " (overleaf--url))))
 
   (overleaf--with-webdriver
-   (unless (and (boundp 'overleaf-cookies)
-                (boundp 'overleaf-save-cookies) overleaf-cookies overleaf-save-cookies)
-     (user-error "Both overleaf-cookies and overleaf-save-cookies need to be set"))
+   (unless overleaf-save-cookies
+     (user-error "Variable `overleaf-save-cookies' needs to be set"))
 
    (setq-local overleaf-url url)
    (let ((session (make-instance 'webdriver-session
@@ -2133,29 +2132,31 @@ driver must be installed and on `exec-path'."
            (webdriver-goto-url session (concat (overleaf--url) "/login"))
            (overleaf--message "Log in to overleaf in the browser window that just opened...")
 
-           ;; Waiting for a specific dashboard element (e.g. a "new
-           ;; project" button) is brittle across Overleaf UI versions
-           ;; and layouts (and wrongly never fires if the element isn't
-           ;; there, even after a successful login) -- navigating away
-           ;; from /login is what actually, reliably means "logged in",
-           ;; regardless of SSO, 2FA, or where login redirects to.
+           ;; Overleaf redirects to the project dashboard after login.
+           ;; Merely leaving /login is not enough: SSO (e.g. Google)
+           ;; navigates to a third-party site first, whose cookies
+           ;; `webdriver-get-all-cookies' would then return.
            (overleaf--webdriver-wait-until 300
-             (not (string-match-p "/login" (webdriver-get-current-url session))))
+             (string-match-p "\\`[^:]+://[^/]+/project"
+                             (webdriver-get-current-url session)))
 
-           ;; The session cookie is set as soon as login completes --
-           ;; no need to navigate into a project (which also assumed at
-           ;; least one existed).
-           (let ((cookies (webdriver-get-all-cookies session)))
+           (let* ((cookies (webdriver-get-all-cookies session))
+                  (session-cookie
+                   (seq-find (lambda (cookie)
+                               (member (alist-get 'name cookie)
+                                       '("overleaf_session2" "overleaf.sid")))
+                             cookies)))
+             (unless session-cookie
+               (error "No Overleaf session cookie found after login"))
              (setf (alist-get (car (overleaf--cookie-domains)) full-cookies nil nil #'string=)
                    (list
-                    (substring (apply #'concat
-                                      (mapcar (lambda (cookie)
-                                                (format "%s=%s; " (alist-get 'name cookie) (alist-get 'value cookie)))
-                                              cookies))
-                               0 -2)
-                    (alist-get 'expiry (aref cookies 0))))
+                    (mapconcat (lambda (cookie)
+                                 (format "%s=%s" (alist-get 'name cookie) (alist-get 'value cookie)))
+                               cookies "; ")
+                    (alist-get 'expiry session-cookie)))
              (funcall overleaf-save-cookies
                       (prin1-to-string full-cookies))
+             (setq overleaf--current-cookies nil)
              (overleaf--message "Logged in, cookies saved.")))
        ;; `webdriver-session-stop' only force-kills the geckodriver
        ;; process (which takes the browser window down with it) *after*
@@ -2237,6 +2238,7 @@ request; when that's detected, this offers to fall back to
                 (setf (alist-get (car (overleaf--cookie-domains)) full-cookies nil nil #'string=)
                       (list new-cookie expiry))
                 (funcall overleaf-save-cookies (prin1-to-string full-cookies))
+                (setq overleaf--current-cookies nil)
                 (overleaf--message "Logged in as %s" email))
             (let ((err (ignore-errors
                          (json-parse-string (plz-response-body response)
