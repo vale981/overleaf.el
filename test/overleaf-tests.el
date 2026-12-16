@@ -360,6 +360,18 @@
                  (setq text (oe-strict-apply text (list op))))
         (should (equal (overleaf--convert-op-positions utf16 base nil) ops))))))
 
+(ert-deftest oe-astral-local-insert-replaced-like-server ()
+  ;; Overleaf turns each UTF-16 surrogate of an insertion into U+FFFD.
+  (cl-letf (((symbol-function 'websocket-openp) (lambda (_) t)))
+    (oe-buffer "ab"
+      (oe-hooks)
+      (goto-char 2)
+      (insert "x𝒩y")
+      (should (equal (buffer-string) "ax��yb"))
+      (should (= (point) 6))
+      (overleaf-queue-pending-edit (current-buffer))
+      (should (equal overleaf--edit-queue '((:p 1 :i "x��y")))))))
+
 ;;; overleaf-tests.el ends here
 
 (ert-deftest oe-nondocument-ack-does-not-reuse-parser-match-data ()

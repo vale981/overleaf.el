@@ -945,6 +945,24 @@ characters.")
         (cl-incf count))
       count)))
 
+(defun overleaf--replace-astral (begin end)
+  "Replace characters outside the BMP between BEGIN and END as Overleaf does.
+Overleaf's server turns each UTF-16 surrogate of an insertion into
+U+FFFD, so every such character becomes two.  Return the new END."
+  (let ((pt (copy-marker (point) t))
+        (end (copy-marker end t))
+        (count 0))
+    (goto-char begin)
+    (while (re-search-forward overleaf--astral-regexp end t)
+      (replace-match "��" t t)
+      (cl-incf count))
+    (goto-char pt)
+    (when (> count 0)
+      (overleaf--message "Overleaf does not support characters outside the BMP; replaced %d with ��" count))
+    (prog1 (marker-position end)
+      (set-marker pt nil)
+      (set-marker end nil))))
+
 (defun overleaf--utf16-length (text)
   "Return the length of TEXT in UTF-16 code units."
   (with-temp-buffer
@@ -1630,6 +1648,7 @@ overleaf."
     (unless overleaf--is-overleaf-change
       (if overleaf--receiving
           (overleaf--reset-buffer-to overleaf--buffer-before-change)
+        (setq end (overleaf--replace-astral begin end))
         (let ((new (overleaf--buffer-string begin end)))
 
           (unless overleaf--change-context
