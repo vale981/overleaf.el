@@ -16,12 +16,14 @@ _Note that active development happens on the `dev` branch._ Changes are rebased 
 
 The ERT suite covers concurrent edit convergence, pending and in-flight
 operations, merge-hook replay, protocol parsing, undo, backups, and a local
-WebSocket roundtrip. With the package dependencies installed, run from this
+WebSocket roundtrip.  `test/overleaf-sim-tests.el` additionally runs randomized
+sessions of several clients against a model of Overleaf's server (UTF-16
+positions, insert sanitization, hash checks) and loads the main suite too. With the package dependencies installed, run from this
 checkout:
 
 ```sh
 emacs -Q --batch --eval '(progn (require (quote package)) (package-initialize))' \
-  -L . -l test/overleaf-tests.el -f ert-run-tests-batch-and-exit
+  -L . -l test/overleaf-sim-tests.el -f ert-run-tests-batch-and-exit
 ```
 
 These tests do not authenticate or modify any Overleaf projects.

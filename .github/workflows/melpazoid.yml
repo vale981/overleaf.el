@@ -39,4 +39,4 @@ jobs:
     - name: Run ERT
       run: |
         emacs -Q --batch --eval "(progn (require 'package) (package-initialize))" \
-          -L . -l test/overleaf-tests.el -f ert-run-tests-batch-and-exit
+          -L . -l test/overleaf-sim-tests.el -f ert-run-tests-batch-and-exit

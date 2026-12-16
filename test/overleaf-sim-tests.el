@@ -1,0 +1,398 @@
+;;; overleaf-sim-tests.el --- Multi-client simulation against a model server -*- lexical-binding: t; -*-
+
+;; Several real overleaf.el client buffers (change hooks, flush, websocket
+;; frame parsing) talk to a model of Overleaf's document-updater.  The model
+;; is written independently of overleaf.el's OT code, after ShareJS's text
+;; type and Overleaf's update pipeline:
+;;
+;; - positions and lengths are UTF-16 code units;
+;; - inserted surrogates are replaced by U+FFFD (UpdateManager._sanitizeUpdate);
+;; - incoming ops are transformed against all later ops with side `left';
+;; - the sender's hash is checked only for untransformed updates;
+;; - the sender gets a bare acknowledgment, the others the transformed op.
+
+(require 'overleaf)
+(require 'ert)
+(require 'websocket)
+(require 'overleaf-tests (expand-file-name "overleaf-tests" (file-name-directory (or load-file-name buffer-file-name))))
+
+;;;; UTF-16 representation
+
+(defun oe-sim-u16 (text)
+  "Return TEXT with every non-BMP character split into surrogate characters."
+  (mapconcat (lambda (c)
+               (if (< c #x10000)
+                   (string c)
+                 (let ((v (- c #x10000)))
+                   (string (+ #xD800 (ash v -10)) (+ #xDC00 (logand v #x3FF))))))
+             text ""))
+
+(defun oe-sim-from-u16 (text)
+  "Inverse of `oe-sim-u16'.  Lone surrogates are kept as they are."
+  (let ((out nil) (i 0) (n (length text)))
+    (while (< i n)
+      (let ((c (aref text i)))
+        (if (and (<= #xD800 c #xDBFF) (< (1+ i) n)
+                 (<= #xDC00 (aref text (1+ i)) #xDFFF))
+            (progn
+              (push (+ #x10000 (ash (- c #xD800) 10) (- (aref text (1+ i)) #xDC00)) out)
+              (setq i (+ i 2)))
+          (push c out)
+          (setq i (1+ i)))))
+    (concat (nreverse out))))
+
+(defun oe-sim-hash (u16)
+  "Overleaf's document hash of the UTF-16 representation U16."
+  (secure-hash 'sha1 (encode-coding-string
+                      (format "blob %d\0%s" (length u16) (oe-sim-from-u16 u16))
+                      'utf-8)))
+
+;;;; ShareJS text type (ops are plists with UTF-16 :p, :i, :d)
+
+(defun oe-sim-apply (doc op)
+  (dolist (c op doc)
+    (let ((p (plist-get c :p)) (i (plist-get c :i)) (d (plist-get c :d)))
+      (unless (<= 0 p (length doc))
+        (error "Position %d outside document of length %d" p (length doc)))
+      (if i
+          (setq doc (concat (substring doc 0 p) i (substring doc p)))
+        (unless (equal d (substring doc p (min (length doc) (+ p (length d)))))
+          (error "Delete component does not match"))
+        (setq doc (concat (substring doc 0 p) (substring doc (+ p (length d)))))))))
+
+(defun oe-sim-transform-position (pos c &optional insert-after)
+  (let ((p (plist-get c :p)))
+    (if-let* ((i (plist-get c :i)))
+        (if (or (< p pos) (and (= p pos) insert-after)) (+ pos (length i)) pos)
+      (let ((d (plist-get c :d)))
+        (cond ((<= pos p) pos)
+              ((<= pos (+ p (length d))) p)
+              (t (- pos (length d))))))))
+
+(defun oe-sim-transform-component (c other side)
+  "Return the list of components C becomes after concurrent OTHER."
+  (let ((p (plist-get c :p)) (i (plist-get c :i)) (d (plist-get c :d))
+        (op (plist-get other :p)) (oi (plist-get other :i)) (od (plist-get other :d)))
+    (cond
+     (i (list (list :p (oe-sim-transform-position p other (eq side 'right)) :i i)))
+     (oi
+      (let ((s d) (out nil))
+        (when (< p op)
+          (push (list :p p :d (substring d 0 (min (length d) (- op p)))) out)
+          (setq s (substring d (min (length d) (- op p)))))
+        (unless (string-empty-p s)
+          (push (list :p (+ p (length oi)) :d s) out))
+        (nreverse out)))
+     ((>= p (+ op (length od))) (list (list :p (- p (length od)) :d d)))
+     ((<= (+ p (length d)) op) (list (copy-sequence c)))
+     (t
+      (let ((new "")
+            (start (max p op))
+            (end (min (+ p (length d)) (+ op (length od)))))
+        (when (< p op) (setq new (substring d 0 (- op p))))
+        (when (> (+ p (length d)) (+ op (length od)))
+          (setq new (concat new (substring d (- (+ op (length od)) p)))))
+        (unless (equal (substring d (- start p) (- end p))
+                       (substring od (- start op) (- end op)))
+          (error "Delete ops delete different text in the same region"))
+        (unless (string-empty-p new)
+          (list (list :p (oe-sim-transform-position p other) :d new))))))))
+
+(defun oe-sim-transform-x (left right)
+  "ShareJS bootstrapTransform's transformX: return (LEFT' RIGHT')."
+  (let ((new-right nil))
+    (dolist (rc right)
+      (let ((new-left nil) (k 0) (n (length left)))
+        (catch 'done
+          (while (< k n)
+            (let ((lc (nth k left)))
+              (setq new-left (append new-left (oe-sim-transform-component lc rc 'left)))
+              (let ((next (oe-sim-transform-component rc lc 'right)))
+                (setq k (1+ k))
+                (cond
+                 ((= (length next) 1) (setq rc (car next)))
+                 ((null next)
+                  (setq new-left (append new-left (nthcdr k left)) rc nil)
+                  (throw 'done nil))
+                 (t
+                  (pcase-let ((`(,l ,r) (oe-sim-transform-x (nthcdr k left) next)))
+                    (setq new-left (append new-left l)
+                          new-right (append new-right r)
+                          rc nil))
+                  (throw 'done nil)))))))
+        (when rc (setq new-right (append new-right (list rc))))
+        (setq left new-left)))
+    (list left new-right)))
+
+(defun oe-sim-transform (op other)
+  "Transform OP against the concurrent OTHER with side `left', as the server does."
+  (car (oe-sim-transform-x op other)))
+
+;;;; Server
+
+(cl-defstruct oe-sim-client buffer ws inbox)
+
+(cl-defstruct oe-sim-server
+  doc (version 0) history inbox clients errors)
+
+(defun oe-sim-op-to-u16 (op)
+  (mapcar (lambda (c)
+            (let ((c (copy-sequence c)))
+              (dolist (k '(:i :d) c)
+                (when (plist-get c k) (plist-put c k (oe-sim-u16 (plist-get c k)))))))
+          op))
+
+(defun oe-sim-op-from-u16 (op)
+  (vconcat
+   (mapcar (lambda (c)
+             (let ((c (copy-sequence c)))
+               (dolist (k '(:i :d) c)
+                 (when (plist-get c k) (plist-put c k (oe-sim-from-u16 (plist-get c k)))))))
+           op)))
+
+(defun oe-sim-send (client wire)
+  "Queue WIRE for CLIENT, encoded as a websocket text frame would be."
+  (setf (oe-sim-client-inbox client)
+        (append (oe-sim-client-inbox client)
+                (list (make-websocket-frame :opcode 'text :completep t
+                                            :payload (encode-coding-string wire 'utf-8))))))
+
+(defun oe-sim-server-process (server sender wire)
+  "Handle the Socket.IO message WIRE from SENDER like Overleaf would."
+  (let* ((json (substring wire (string-match "{" wire)))
+         (msg (json-parse-string json :object-type 'plist :array-type 'list))
+         (update (cadr (plist-get msg :args)))
+         (v (plist-get update :v))
+         (tc (plist-get (plist-get update :meta) :tc))
+         (op (oe-sim-op-to-u16 (plist-get update :op))))
+    (condition-case err
+        (progn
+          (unless (equal (plist-get msg :name) "applyOtUpdate")
+            (error "Unexpected message %S" (plist-get msg :name)))
+          (when (and tc (not (string-match-p "\\`[0-9a-f]*\\'" tc)))
+            (error "Invalid meta.tc %S" tc))
+          (unless (<= 0 v (oe-sim-server-version server))
+            (error "Op at future version %d (server %d)" v (oe-sim-server-version server)))
+          (dolist (c op)
+            (when (plist-get c :i)
+              (plist-put c :i (replace-regexp-in-string "[\uD800-\uDFFF]" "�"
+                                                        (plist-get c :i)))))
+          (dolist (old (nthcdr v (oe-sim-server-history server)))
+            (setq op (oe-sim-transform op old)))
+          (let ((doc (oe-sim-apply (oe-sim-server-doc server) op))
+                (applied-at (oe-sim-server-version server)))
+            (when (and (plist-get update :hash) (= v applied-at)
+                       (not (equal (oe-sim-hash doc) (plist-get update :hash))))
+              (error "Invalid hash"))
+            (setf (oe-sim-server-doc server) doc
+                  (oe-sim-server-history server) (append (oe-sim-server-history server) (list op))
+                  (oe-sim-server-version server) (1+ applied-at))
+            (dolist (client (oe-sim-server-clients server))
+              (if (eq client sender)
+                  (progn
+                    (oe-sim-send client (format "6:::%s[]" (substring wire 2 (string-match "::" wire 2))))
+                    (oe-sim-send client (concat "5:::" (json-encode
+                                                        `(:name "otUpdateApplied"
+                                                          :args [(:v ,applied-at :doc "doc")])))))
+                (oe-sim-send client
+                             (concat "5:::" (json-encode
+                                             `(:name "otUpdateApplied"
+                                               :args [(:doc "doc" :op ,(oe-sim-op-from-u16 op)
+                                                       :v ,applied-at
+                                                       :lastV ,(plist-get update :lastV)
+                                                       :hash ,(plist-get update :hash))]))))))))
+      (error (push (list 'server (error-message-string err) wire) (oe-sim-server-errors server))))))
+
+;;;; Clients
+
+(defvar oe-sim--server nil)
+
+(defun oe-sim-make-client (server n track-changes)
+  (let* ((ws (intern (format "oe-sim-ws-%d" n)))
+         (buffer (generate-new-buffer (format " *oe-sim-%d*" n)))
+         (client (make-oe-sim-client :buffer buffer :ws ws)))
+    (with-current-buffer buffer
+      (insert (oe-sim-from-u16 (oe-sim-server-doc server)))
+      (setq-local overleaf--buffer buffer
+                  overleaf-document-id "doc"
+                  overleaf--websocket ws
+                  overleaf--doc-version (1- (oe-sim-server-version server))
+                  overleaf--buffer-before-edit-queue (buffer-string)
+                  overleaf--last-good-state (buffer-string)
+                  overleaf-track-changes track-changes)
+      (buffer-enable-undo)
+      (add-hook 'before-change-functions #'overleaf--before-change-function nil t)
+      (add-hook 'after-change-functions #'overleaf--after-change-function nil t))
+    (puthash ws buffer overleaf--ws->buffer-table)
+    client))
+
+(defun oe-sim-client-by-ws (server ws)
+  (seq-find (lambda (c) (eq (oe-sim-client-ws c) ws)) (oe-sim-server-clients server)))
+
+(defmacro oe-sim-with-mocks (server &rest body)
+  "Run BODY with the network stubbed out and failures recorded in SERVER."
+  (declare (indent 1))
+  `(let ((oe-sim--server ,server) (inhibit-message t) (message-log-max nil))
+     (cl-letf (((symbol-function 'websocket-openp) (lambda (_) t))
+               ((symbol-function 'overleaf--send-position-update) #'ignore)
+               ((symbol-function 'overleaf--update-modeline) #'ignore)
+               ((symbol-function 'websocket-send-text)
+                (lambda (ws text)
+                  (setf (oe-sim-server-inbox oe-sim--server)
+                        (append (oe-sim-server-inbox oe-sim--server)
+                                (list (cons (oe-sim-client-by-ws oe-sim--server ws)
+                                            (decode-coding-string
+                                             (encode-coding-string text 'utf-8) 'utf-8)))))))
+               ((symbol-function 'overleaf-connect)
+                (lambda () (push (list 'reconnect (buffer-name)) (oe-sim-server-errors oe-sim--server))))
+               ((symbol-function 'overleaf--warn)
+                (lambda (&rest args)
+                  (push (list 'warn (apply #'format args)) (oe-sim-server-errors oe-sim--server)))))
+       ,@body)))
+
+(defun oe-sim-cleanup (server)
+  (dolist (c (oe-sim-server-clients server))
+    (remhash (oe-sim-client-ws c) overleaf--ws->buffer-table)
+    (kill-buffer (oe-sim-client-buffer c))))
+
+;;;; Random local editing
+
+(defconst oe-sim-alphabet
+  '("a" "b" "Z" " " "\n" "中" "é" "\"" "\\" ":::" "𝒩" "𝜓" "😀" "{}" "\t")
+  "Fragments for insertions: ASCII, JSON specials, CJK, and non-BMP text.")
+
+(defun oe-sim-random-string (state)
+  (apply #'concat (cl-loop repeat (1+ (cl-random 4 state))
+                           collect (nth (cl-random (length oe-sim-alphabet) state)
+                                        oe-sim-alphabet))))
+
+(defun oe-sim-local-edit (state)
+  "Perform one random user-level edit in the current buffer."
+  (let ((pos (1+ (cl-random (1+ (buffer-size)) state))))
+    (goto-char pos)
+    (pcase (cl-random 6 state)
+      (0 (insert (oe-sim-random-string state)))
+      (1 (dotimes (_ (1+ (cl-random 4 state)))
+           (insert (nth (cl-random (length oe-sim-alphabet) state) oe-sim-alphabet))))
+      (2 (delete-region pos (min (point-max) (+ pos (cl-random 6 state)))))
+      (3 (dotimes (_ (1+ (cl-random 4 state)))
+           (unless (bobp) (delete-char -1))))
+      (4 (let ((end (min (point-max) (+ pos (cl-random 6 state)))))
+           (upcase-region pos end)))
+      (5 (let ((end (min (point-max) (+ pos (cl-random 6 state)))))
+           (delete-region pos end)
+           (goto-char pos)
+           (insert (oe-sim-random-string state)))))))
+
+;;;; Driver
+
+(defun oe-sim-step (server state)
+  "Perform one random event.  Return nil when nothing could be done."
+  (let* ((clients (oe-sim-server-clients server))
+         (client (nth (cl-random (length clients) state) clients)))
+    (pcase (cl-random 4 state)
+      (0 (with-current-buffer (oe-sim-client-buffer client)
+           (oe-sim-local-edit state))
+         t)
+      (1 (overleaf--flush-edit-queue (oe-sim-client-buffer client)) t)
+      (2 (when-let* ((msg (pop (oe-sim-server-inbox server))))
+           (oe-sim-server-process server (car msg) (cdr msg))
+           t))
+      (3 (when-let* ((frame (pop (oe-sim-client-inbox client))))
+           (overleaf--on-message (oe-sim-client-ws client) frame)
+           t)))))
+
+(defun oe-sim-settle (server)
+  "Deliver everything and flush every client until nothing is pending."
+  (let ((rounds 0) (busy t))
+    (while busy
+      (setq busy nil rounds (1+ rounds))
+      (when (> rounds 200) (error "Simulation did not settle"))
+      (dolist (c (oe-sim-server-clients server))
+        (with-current-buffer (oe-sim-client-buffer c)
+          (overleaf-queue-pending-edit (current-buffer))
+          (when overleaf--edit-queue
+            (overleaf--flush-edit-queue (current-buffer))
+            (unless overleaf--edit-queue (setq busy t)))))
+      (while (oe-sim-server-inbox server)
+        (let ((msg (pop (oe-sim-server-inbox server))))
+          (oe-sim-server-process server (car msg) (cdr msg)))
+        (setq busy t))
+      (dolist (c (oe-sim-server-clients server))
+        (while (oe-sim-client-inbox c)
+          (overleaf--on-message (oe-sim-client-ws c) (pop (oe-sim-client-inbox c)))
+          (setq busy t))))))
+
+(defun oe-sim-run (seed &rest args)
+  "Run one simulation with SEED and return a failure description or nil.
+ARGS: :clients, :steps, :doc (initial text), :track-changes."
+  (let* ((state (cl-make-random-state seed))
+         (server (make-oe-sim-server
+                  :doc (oe-sim-u16 (or (plist-get args :doc) "Hello 𝑠 world\n中文\n"))
+                  :version 3)))
+    (setf (oe-sim-server-history server) (make-list 3 nil))
+    (unwind-protect
+        (oe-sim-with-mocks server
+          (setf (oe-sim-server-clients server)
+                (cl-loop for n below (or (plist-get args :clients) 2)
+                         collect (oe-sim-make-client server n (plist-get args :track-changes))))
+          (dotimes (_ (or (plist-get args :steps) 40))
+            (oe-sim-step server state))
+          (oe-sim-settle server)
+          (dolist (c (oe-sim-server-clients server))
+            (with-current-buffer (oe-sim-client-buffer c)
+              (when (or overleaf--edit-queue overleaf--edits-in-flight)
+                (push (list 'unsent (buffer-name) overleaf--edit-queue
+                            (length overleaf--edits-in-flight))
+                      (oe-sim-server-errors server)))))
+          (let ((expected (oe-sim-from-u16 (oe-sim-server-doc server))))
+            (or (and (oe-sim-server-errors server)
+                     (list :seed seed :errors (reverse (oe-sim-server-errors server))))
+                (cl-loop for c in (oe-sim-server-clients server)
+                         for text = (with-current-buffer (oe-sim-client-buffer c) (buffer-string))
+                         unless (equal text expected)
+                         return (list :seed seed :diverged (buffer-name (oe-sim-client-buffer c))
+                                      :client text :server expected)))))
+      (oe-sim-cleanup server))))
+
+;;;; Model self-checks
+
+(ert-deftest oe-sim-model-utf16-roundtrip-and-hash ()
+  (let ((text "x 𝑠> 0: 𝐽(𝜔) = 𝜋𝐷(𝜔) ⎧ 中\n"))
+    (should (equal (oe-sim-from-u16 (oe-sim-u16 text)) text))
+    (should (= (length (oe-sim-u16 text)) 31))
+    ;; Value from Overleaf's _computeHash in Node.
+    (should (equal (oe-sim-hash (oe-sim-u16 text)) "8eed407cabcd8891f5bcaa50830df08ba47f68a9"))))
+
+(ert-deftest oe-sim-model-transform-converges ()
+  ;; The model server's transform must itself satisfy TP1.
+  (let ((state (cl-make-random-state 11)))
+    (dotimes (_ 500)
+      (let* ((base "abcdef中\nxyz")
+             (a (oe-random-ops base state))
+             (b (oe-random-ops base state))
+             (x (oe-sim-transform-x a b)))
+        (should (equal (oe-sim-apply (oe-sim-apply base a) (cadr x))
+                       (oe-sim-apply (oe-sim-apply base b) (car x))))))))
+
+;;;; Simulations
+
+(defun oe-sim-check (seeds &rest args)
+  (let ((failures (delq nil (mapcar (lambda (seed) (apply #'oe-sim-run seed args)) seeds))))
+    (should-not (car failures))))
+
+(ert-deftest oe-sim-two-clients-converge ()
+  (oe-sim-check (number-sequence 1 150) :clients 2 :steps 40))
+
+(ert-deftest oe-sim-three-clients-converge ()
+  (oe-sim-check (number-sequence 1 60) :clients 3 :steps 60))
+
+(ert-deftest oe-sim-track-changes-converge ()
+  (oe-sim-check (number-sequence 1 40) :clients 2 :steps 40 :track-changes t))
+
+(ert-deftest oe-sim-single-client-never-diverges ()
+  ;; No concurrency at all: any failure here is a pure client bug.
+  (oe-sim-check (number-sequence 1 80) :clients 1 :steps 60))
+
+(provide 'overleaf-sim-tests)
+;;; overleaf-sim-tests.el ends here
