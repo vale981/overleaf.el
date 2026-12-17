@@ -352,6 +352,9 @@ edited from the overleaf interface.   The download URL will then be of the form
   "Is set to t if the current change in the buffer comes from overleaf.
 Used to inhibit the change detection.")
 
+(defvar-local overleaf--user-positions nil
+  "A hash table relating user ids to overlays representing their cursors.")
+
 (defvar-local overleaf--reconnect-timer nil
   "Timer for the next automatic reconnect, or nil.")
 
@@ -2280,9 +2283,6 @@ See `overleaf--before-change-function' and `overleaf--after-change-function'."
   column
   overlay)
 
-(defvar-local overleaf--user-positions nil
-  "A hash table relating user ids to overlays representing their cursors.")
-
 (defun overleaf--id-to-color (id)
   "Hashes the ID to get a color to use for it.
 
@@ -2928,7 +2928,7 @@ That is the buffer without the edits Overleaf has not acknowledged."
 
 (defun overleaf--cleanup-backup ()
   "Ask the user if they want to delete the local backup file."
-  (when-let ((backup (overleaf--local-backup-file)))
+  (when-let* ((backup (overleaf--local-backup-file)))
     (when (file-exists-p backup)
       (when (y-or-n-p (format "Delete local backup file %s? " backup))
         (delete-file backup)))))
@@ -2950,7 +2950,8 @@ That is the buffer without the edits Overleaf has not acknowledged."
                 nil t))))
 
 (defun overleaf--ediff-three-way (local-buffer target-buffer ancestor-file)
-  "Start a three-way ediff between LOCAL-BUFFER and TARGET-BUFFER with ANCESTOR-FILE."
+  "Start a three-way ediff between LOCAL-BUFFER and TARGET-BUFFER.
+ANCESTOR-FILE holds the common ancestor."
   (let* ((ancestor-buffer (generate-new-buffer "*overleaf-ancestor*"))
          (server-buffer (generate-new-buffer "*overleaf-server*"))
          (coding (with-current-buffer target-buffer buffer-file-coding-system))
