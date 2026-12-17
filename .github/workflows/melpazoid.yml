@@ -23,6 +23,9 @@ jobs:
     # cached layers.
     - name: Build melpazoid's image
       run: |
+        # mirrors.kernel.org resets the Emacs tarball download from the
+        # runners; fetch from the GNU mirror redirector with retries.
+        sed -i 's#curl -fsSL https://mirrors.kernel.org/gnu/\(emacs/[^ ]*\) | tar -xz -C /tmp#curl -fsSL --retry 5 --retry-all-errors -o /tmp/emacs.tar.gz https://ftpmirror.gnu.org/\1 \&\& tar -xzf /tmp/emacs.tar.gz -C /tmp#' ~/melpazoid/docker/Dockerfile
         # The inputs melpazoid.py normally writes before building.
         mkdir -p ~/melpazoid/pkg
         touch ~/melpazoid/_requirements.el ~/melpazoid/_native_deps
