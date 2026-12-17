@@ -750,6 +750,27 @@ Locally \"L\" was in flight and \"Q\" queued; someone else prepended
     (should (equal (oe-merge-lost-history t) '("RaLbcQ" ((:p 5 :i "Q")))))
     (should (equal (oe-merge-lost-history nil) '("RaLbcQ" ((:p 2 :i "L") (:p 5 :i "Q")))))))
 
+(ert-deftest oe-login-cookies-survive-a-restart ()
+  (let* ((dir (make-temp-file "oe-cookies" t))
+         (overleaf-cookie-file (expand-file-name "sub/cookies.eld" dir))
+         (overleaf-cookies nil)
+         (overleaf--current-cookies nil)
+         (overleaf-url "https://overleaf.example.org"))
+    (unwind-protect
+        (progn
+          (funcall overleaf-save-cookies
+                   (prin1-to-string '(("example.org" "overleaf_session2=s3cr3t" nil))))
+          (should (= (file-modes overleaf-cookie-file) #o600))
+          ;; A new session: nothing in memory, the file remains.
+          (setq overleaf-cookies nil overleaf--current-cookies nil)
+          (should (equal (overleaf--get-cookies) "overleaf_session2=s3cr3t")))
+      (delete-directory dir t))))
+
+(ert-deftest oe-no-cookie-file-keeps-cookies-for-the-session-only ()
+  (let ((overleaf-cookie-file nil) (overleaf-cookies nil) (overleaf--current-cookies nil))
+    (funcall overleaf-save-cookies (prin1-to-string '(("example.org" "s=1" nil))))
+    (should (equal overleaf-cookies '(("example.org" "s=1" nil))))))
+
 (provide 'overleaf-tests)
 ;;; overleaf-tests.el ends here
 

@@ -78,9 +78,8 @@ through the developer tools in your favorite browser.
 The simplest option, provided the Overleaf instance you're using
 doesn't have bot-protection on its login form: `M-x overleaf-login`
 logs in directly over HTTP (no browser or `geckodriver` required),
-prompting for your email and password. The variable
-`overleaf-save-cookies` must be set, same as for
-`overleaf-login-via-browser` below.
+prompting for your email and password. The cookies are kept across
+sessions as described for `overleaf-login-via-browser` below.
 
 This works for self-hosted Overleaf instances, whose login form is
 typically a plain POST. The public overleaf.com site requires solving
@@ -109,13 +108,18 @@ Either way, this must be a profile dedicated to this purpose, not the
 one your regular browser is currently using -- Firefox and Chrome both
 refuse to run two instances against the same profile at once.
 
-The variable `overleaf-save-cookies` must be set to a function that
-receives a string containing the cookies and saving it either directly
-into `overleaf-cookies` via `setq` (that's the default) or stores it by
-some other means. In the latter case the variable `overleaf-cookies`
-must be assigned a function that returns the cookie string. For
-example, the cookies can be stored and loaded from a `gpg` encrypted
-file:
+Both login commands keep the cookies across Emacs sessions, in
+`overleaf-cookie-file` (`overleaf-cookies.eld` in your
+`user-emacs-directory`), readable only by you. To have it encrypted,
+give it a name ending in `.gpg`:
+```elisp
+  (setq overleaf-cookie-file (locate-user-emacs-file "overleaf-cookies.eld.gpg"))
+```
+Set it to `nil` to keep the cookies for the current session only.
+
+For other ways of storing them, set `overleaf-save-cookies` to a
+function that receives a string containing the cookies and stores it,
+and `overleaf-cookies` to a function that returns them, for example:
 ```elisp
   (let ((cookie-file "/home/user/.overleaf-cookies.gpg"))
       (setq overleaf-save-cookies

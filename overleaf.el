@@ -199,15 +199,41 @@ profile.  Otherwise prompt."
                 (signal 'sqlite-error err))))))
       (user-error "Sqlite not available!"))))
 
+(defcustom overleaf-cookie-file (locate-user-emacs-file "overleaf-cookies.eld")
+  "File in which logins keep the session cookies across Emacs sessions.
+It is written readable only by you.  A name ending in \".gpg\" is
+encrypted with EasyPG.  If nil, cookies last only for the session.
+Only used while `overleaf-cookies' and `overleaf-save-cookies' have
+their default values."
+  :type '(choice (file :tag "File") (const :tag "Don't keep" nil)))
+
+(defun overleaf--write-cookie-file (cookies)
+  "Store the printed cookie alist COOKIES in `overleaf-cookie-file'."
+  (when overleaf-cookie-file
+    (let ((file (expand-file-name overleaf-cookie-file)))
+      (make-directory (file-name-directory file) t)
+      (with-file-modes #o600
+        (with-temp-file file (insert cookies)))
+      (set-file-modes file #o600))))
+
+(defun overleaf--read-cookie-file ()
+  "Return the cookie alist stored in `overleaf-cookie-file', or nil."
+  (when-let* ((file (and overleaf-cookie-file (expand-file-name overleaf-cookie-file)))
+              ((file-readable-p file)))
+    (with-temp-buffer
+      (insert-file-contents file)
+      (read (current-buffer)))))
+
 (defvar overleaf-save-cookies (lambda (cookies)
-                                (setq overleaf-cookies (read cookies)))
+                                (setq overleaf-cookies (read cookies))
+                                (overleaf--write-cookie-file cookies))
   "A function (lambda) that stores the session cookies.
 The function receives a string containing the printed representation
 of the session cookies alist (see `overleaf--get-full-cookies') and
 stores it in a way that `overleaf-cookies' can access it.  The default
-implementation reads the string back into its Lisp value and sets
-`overleaf-cookies' to that.  Another possibility is to store the
-string into a gpg encrypted file.  See `overleaf-save-cookies-to-file'
+implementation reads the string back into its Lisp value, sets
+`overleaf-cookies' to that, and keeps it in `overleaf-cookie-file' for
+later sessions.  Alternatively, see `overleaf-save-cookies-to-file'
 \(paired with `overleaf-read-cookies-from-file', which does the
 corresponding `read' when loading it back).")
 
@@ -564,10 +590,12 @@ The context window size is configured using `overleaf-context-size'."
       overleaf--current-cookies
     (condition-case err
         (setq overleaf--current-cookies
-              (if (or (functionp overleaf-cookies)
-                      (fboundp 'overleaf-cookies))
-                  (funcall overleaf-cookies)
-                overleaf-cookies))
+              (or (if (or (functionp overleaf-cookies)
+                          (fboundp 'overleaf-cookies))
+                      (funcall overleaf-cookies)
+                    overleaf-cookies)
+                  ;; Cookies from a login in an earlier session.
+                  (overleaf--read-cookie-file)))
       (error
        (overleaf--warn "Error while loading cookies: %s" (error-message-string err))
        nil))))
@@ -2834,7 +2862,8 @@ Requires `overleaf-cookies'.  Prompt for project/document when needed."
   (interactive)
   (overleaf-mode t)
   (overleaf-disconnect)
-  (unless overleaf-cookies (user-error "Please set `overleaf-cookies'"))
+  (unless (overleaf--get-full-cookies)
+    (user-error "Not logged in: use `overleaf-login' or set `overleaf-cookies'"))
   (unless overleaf-url
     (setq-local overleaf-url (read-string "Overleaf URL: " (overleaf--url))))
   (if overleaf-project-id
