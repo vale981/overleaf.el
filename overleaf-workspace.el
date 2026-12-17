@@ -24,6 +24,7 @@
 (require 'overleaf)
 (require 'plz)
 (require 'websocket)
+(require 'ediff)
 
 (defgroup overleaf-workspace nil
   "Mirror whole Overleaf projects locally."
@@ -411,11 +412,14 @@ is called with the results, an alist of (PATH . WHAT)."
 ;;;; Resolving conflicts
 
 (defun overleaf-workspace--conflicts (root)
-  "Return the paths in ROOT with a conflicting server version waiting."
-  (let ((dir (expand-file-name ".overleaf/remote" root)))
+  "Return the paths in ROOT with a conflicting server version waiting.
+Only files of the project count, not whatever else appeared there."
+  (let ((dir (expand-file-name ".overleaf/remote" root))
+        (entities (plist-get (ignore-errors (overleaf-workspace--read root)) :entities)))
     (when (file-directory-p dir)
-      (mapcar (lambda (file) (file-relative-name file dir))
-              (directory-files-recursively dir "")))))
+      (seq-filter (lambda (path) (assoc path entities))
+                  (mapcar (lambda (file) (file-relative-name file dir))
+                          (directory-files-recursively dir ""))))))
 
 (defun overleaf-workspace--resolved (root path)
   "Take the waiting server version of PATH in ROOT as the new base."
@@ -431,19 +435,48 @@ is called with the results, an alist of (PATH . WHAT)."
       (make-directory (file-name-directory (overleaf-workspace--base-file root path)) t)
       (rename-file remote (overleaf-workspace--base-file root path) t))))
 
+(defun overleaf-workspace--unresolved-p (text)
+  "Return non-nil if the merge result TEXT still has ediff's conflict markers."
+  (seq-some (lambda (marker) (and (stringp marker) (string-search marker text)))
+            ediff-combination-pattern))
+
+(defun overleaf-workspace--finish-resolve (root path merged)
+  "Make MERGED the local text of PATH in ROOT and mark PATH resolved.
+A buffer visiting the file receives it as edits, which a live
+connection sends on, and is saved."
+  (let* ((file (expand-file-name path root))
+         (buffer (find-buffer-visiting file)))
+    (if (not buffer)
+        (overleaf-workspace--write-file file merged nil)
+      (with-temp-buffer
+        (insert merged)
+        (overleaf--sync-surgically (current-buffer) buffer))
+      (with-current-buffer buffer (save-buffer)))
+    (overleaf-workspace--resolved root path)
+    (overleaf-workspace--refresh root)))
+
+(defun overleaf-workspace--text-buffer (name text)
+  "Return a new read-only buffer NAME holding TEXT, visiting no file."
+  (let ((buffer (generate-new-buffer name)))
+    (with-current-buffer buffer
+      (insert text)
+      (set-buffer-modified-p nil)
+      (setq buffer-read-only t))
+    buffer))
+
 ;;;###autoload
 (defun overleaf-workspace-resolve (&optional path)
   "Merge PATH, or the next file whose local and server changes overlapped.
-Documents are merged with ediff against the last synced version; for
-binary files, choose which version to keep."
+Documents are merged with ediff, against the last synced version when
+it is known; quitting with no differences left unresolved makes the
+merge the local version.  For binary files, choose which version to keep."
   (interactive (list (overleaf-workspace--path-at-point)))
   (let* ((root (or (overleaf-workspace-root) (user-error "Not in an Overleaf workspace")))
          (path (or (and path (member path (overleaf-workspace--conflicts root)) path)
                    (car (overleaf-workspace--conflicts root))
                    (user-error "No conflicts in %s" root)))
          (file (expand-file-name path root))
-         (remote (overleaf-workspace--remote-file root path))
-         (base (overleaf-workspace--base-file root path)))
+         (remote (overleaf-workspace--remote-file root path)))
     (if (eq (plist-get (cdr (assoc path (plist-get (overleaf-workspace--read root) :entities))) :type)
             'file)
         (progn
@@ -452,17 +485,36 @@ binary files, choose which version to keep."
           (overleaf-workspace--resolved root path)
           (overleaf-workspace--refresh root)
           (message "Overleaf: resolved %s" path))
-      (ediff-merge-files-with-ancestor
-       file remote base
-       (list (lambda ()
-               (add-hook 'ediff-quit-merge-hook
-                         (lambda ()
-                           (when (file-exists-p remote)
-                             (overleaf-workspace--resolved root path)
-                             (overleaf-workspace--refresh root)
-                             (message "Overleaf: resolved %s" path)))
-                         nil t)))
-       file))))
+      ;; The server and base versions are shown from buffers visiting no
+      ;; file: saving them must not touch the workspace's state.
+      (let* ((local (or (find-buffer-visiting file) (find-file-noselect file)))
+             (remote-text (overleaf-workspace--read-file remote nil))
+             (base-text (overleaf-workspace--read-file
+                         (overleaf-workspace--base-file root path) nil))
+             (remote-buffer (overleaf-workspace--text-buffer
+                             (format "*overleaf server: %s*" path) remote-text))
+             ;; A base equal to the server version tells nothing; merge
+             ;; the two versions directly then.
+             (base-buffer (and base-text (not (equal base-text remote-text))
+                               (overleaf-workspace--text-buffer
+                                (format "*overleaf base: %s*" path) base-text)))
+             (finish
+              (lambda ()
+                (let ((merged (with-current-buffer ediff-buffer-C
+                                (buffer-substring-no-properties (point-min) (point-max)))))
+                  (kill-buffer ediff-buffer-C)
+                  (kill-buffer remote-buffer)
+                  (when base-buffer (kill-buffer base-buffer))
+                  (if (overleaf-workspace--unresolved-p merged)
+                      (message "Overleaf: %s still has unresolved differences; resolve it again" path)
+                    (overleaf-workspace--finish-resolve root path merged)
+                    (message "Overleaf: resolved %s" path)))))
+             (startup (list (lambda () (setq-local ediff-quit-merge-hook (list finish))))))
+        (when (buffer-modified-p local)
+          (user-error "Save %s before resolving it" path))
+        (if base-buffer
+            (ediff-merge-buffers-with-ancestor local remote-buffer base-buffer startup)
+          (ediff-merge-buffers local remote-buffer startup))))))
 
 ;;;; Uploading
 

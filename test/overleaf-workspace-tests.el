@@ -240,5 +240,64 @@ Return (BUFFER-TEXT QUEUED-EDITS CONFLICT)."
             (should (string-match-p "F Pull" menu))))
       (transient-quit-all))))
 
+(ert-deftest ow-resolve-finishes-only-with-the-merge-written ()
+  (ow-with-workspace ow-tree '(("d-main" . "a\nb\nc\n") ("d-sec" . "s\n") ("x-plot" . "img"))
+    (ow-pull)
+    (ow-set-file "main.tex" "a\nLOCAL\nc\n")
+    (setq ow-remote '(("d-main" . "a\nREMOTE\nc\n") ("d-sec" . "s\n") ("x-plot" . "img")))
+    (ow-pull)
+    ;; Files that are not part of the project, e.g. AUCTeX's auto/ cache
+    ;; created next to an opened server copy, are no conflicts.
+    (ow-set-file ".overleaf/remote/auto/main.el" "(junk)\n")
+    (should (equal (overleaf-workspace--conflicts default-directory) '("main.tex")))
+    (should (overleaf-workspace--unresolved-p
+             (concat (car ediff-combination-pattern) "\nx\n")))
+    ;; The file is open: the merge goes into its buffer, which is saved.
+    (let ((buffer (find-file-noselect (expand-file-name "main.tex"))))
+      (unwind-protect
+          (progn
+            (overleaf-workspace--finish-resolve default-directory "main.tex" "a\nMERGED\nc\n")
+            (should (equal (with-current-buffer buffer (buffer-string)) "a\nMERGED\nc\n"))
+            (should-not (buffer-modified-p buffer))
+            (should (equal (ow-file "main.tex") "a\nMERGED\nc\n"))
+            (should (equal (ow-file ".overleaf/base/main.tex") "a\nREMOTE\nc\n"))
+            (should-not (overleaf-workspace--conflicts default-directory)))
+        (kill-buffer buffer)))
+    ;; The merged local change is kept by the next pull, not reported again.
+    (should (eq (cdr (assoc "main.tex" (ow-pull))) :keep))))
+
+(defun ow-resolve-taking-server-side (local server base &optional lose-base)
+  "Resolve a conflict with ediff, taking the server side everywhere.
+LOSE-BASE replaces the ancestor with the server version first, as an
+interrupted resolve used to.  Return (FILE CONFLICTS BASE LEFTOVERS)."
+  (ow-with-workspace ow-tree `(("d-main" . ,base) ("d-sec" . "s\n") ("x-plot" . "img"))
+    (ow-pull)
+    (ow-set-file "main.tex" local)
+    (setq ow-remote `(("d-main" . ,server) ("d-sec" . "s\n") ("x-plot" . "img")))
+    (ow-pull)
+    (when lose-base (ow-set-file ".overleaf/base/main.tex" server))
+    (overleaf-workspace-resolve "main.tex")
+    (with-current-buffer (seq-find (lambda (b) (eq (buffer-local-value 'major-mode b) 'ediff-mode))
+                                   (buffer-list))
+      (dotimes (n ediff-number-of-differences)
+        (ediff-jump-to-difference (1+ n))
+        (ediff-copy-B-to-C nil))
+      (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t)))
+        (ediff-quit nil)))
+    (prog1 (list (ow-file "main.tex")
+                 (overleaf-workspace--conflicts default-directory)
+                 (ow-file ".overleaf/base/main.tex")
+                 (seq-filter (lambda (b) (string-match-p "overleaf \\(server\\|base\\)" (buffer-name b)))
+                             (buffer-list)))
+      (when-let* ((buffer (find-buffer-visiting (expand-file-name "main.tex"))))
+        (kill-buffer buffer)))))
+
+(ert-deftest ow-resolve-with-ediff ()
+  (should (equal (ow-resolve-taking-server-side "a\nLOCAL\nc\n" "a\nREMOTE\nc\n" "a\nb\nc\n")
+                 '("a\nREMOTE\nc\n" nil "a\nREMOTE\nc\n" nil)))
+  ;; Without a usable ancestor the two versions are merged directly.
+  (should (equal (ow-resolve-taking-server-side "a\nLOCAL\nc\n" "a\nREMOTE\nc\n" "a\nb\nc\n" t)
+                 '("a\nREMOTE\nc\n" nil "a\nREMOTE\nc\n" nil))))
+
 (provide 'overleaf-workspace-tests)
 ;;; overleaf-workspace-tests.el ends here
