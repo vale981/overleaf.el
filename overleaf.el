@@ -413,6 +413,9 @@ Each is (TAIL . CHANGE): CHANGE was made when the undo list was TAIL.")
 (defvar-local overleaf--early-updates nil
   "Remote updates received while joining the document, newest first.")
 
+(defvar-local overleaf--join-lost-history nil
+  "Non-nil when the server could not send the updates missed while away.")
+
 (defvar-local overleaf--join-from-version nil
   "The version the pending joinDoc request asked to catch up from.")
 
@@ -709,33 +712,44 @@ If STOP is non-nil, require user action instead of retrying."
           (overleaf--update-modeline))))))
 
 (defun overleaf--sync-surgically (source-buf target-buf)
-  "Copy SOURCE-BUF into TARGET-BUF, preserving unchanged text and change hooks.
-Use Emacs' diff engine, avoiding incompatible zero-context hunk coordinates
-in BSD and GNU diff.  Widen both buffers for the duration of the merge."
+  "Make TARGET-BUF's text equal to SOURCE-BUF's with small edits.
+Each edit goes through the change hooks, so only what differs is sent
+to Overleaf.  Both buffers are widened for the duration."
   (unless (eq source-buf target-buf)
-    (with-current-buffer source-buf
-      (save-restriction
-        (widen)
-        (with-current-buffer target-buf
+    (let* ((text-of (lambda (b) (with-current-buffer b
+                                  (save-restriction (widen)
+                                    (buffer-substring-no-properties (point-min) (point-max))))))
+           (ops (overleaf--diff-ops (funcall text-of target-buf) (funcall text-of source-buf))))
+      (with-current-buffer target-buf
+        (save-excursion
           (save-restriction
             (widen)
             (let ((inhibit-read-only t))
-              (replace-buffer-contents source-buf))))))))
+              (if (not (listp ops))
+                  (replace-buffer-contents source-buf)
+                (dolist (op ops)
+                  (goto-char (1+ (plist-get op :p)))
+                  (if-let* ((text (plist-get op :i)))
+                      (insert text)
+                    (delete-region (point) (+ (point) (length (plist-get op :d))))))
+                (unless (equal (funcall text-of target-buf) (funcall text-of source-buf))
+                  (replace-buffer-contents source-buf))))))))))
 
 (defun overleaf--handle-pong (ws)
   "Respond to a heart-beat message from WS."
   (websocket-send-text ws "2::"))
 
 ;; Check without side effects whether OPS replay cleanly onto BASE-TEXT.
+(defun overleaf--apply-ops-to-text (text ops)
+  "Return TEXT with the sequential OPS applied."
+  (with-temp-buffer
+    (insert text)
+    (overleaf--apply-changes-internal (mapcar #'copy-sequence ops))
+    (buffer-substring-no-properties (point-min) (point-max))))
+
 (defun overleaf--replay-reproduces-p (base-text ops expected-text)
   "Return non-nil if applying OPS to BASE-TEXT succeeds and yields EXPECTED-TEXT."
-  (condition-case nil
-      (with-temp-buffer
-        (insert base-text)
-        (overleaf--apply-changes-internal (mapcar #'copy-sequence ops))
-        (string= (buffer-substring-no-properties (point-min) (point-max))
-                 expected-text))
-    (error nil)))
+  (equal (ignore-errors (overleaf--apply-ops-to-text base-text ops)) expected-text))
 
 (defun overleaf--send-join-doc (ws &optional from-version)
   "Join the document over WS, with the updates since FROM-VERSION if non-nil.
@@ -769,6 +783,114 @@ edits, which are left in `overleaf--edit-queue'."
            (overleaf--text-before-ops overleaf--edit-queue (overleaf--buffer-string)))
          server-text))
 
+(defun overleaf--line-hunks (from to)
+  "Return the line hunks turning the text FROM into TO.
+Each is (OLD-START OLD-COUNT NEW-START NEW-COUNT); a START whose COUNT
+is 0 names the line before the empty range.  This reads diff's normal
+output format, which POSIX specifies, unlike the zero-context unified
+hunk coordinates that BSD and GNU diff print differently."
+  (let ((old-file (make-temp-file "overleaf-old"))
+        (new-file (make-temp-file "overleaf-new"))
+        (coding-system-for-write 'utf-8-unix)
+        (hunks nil))
+    (unwind-protect
+        (progn
+          (write-region from nil old-file nil 'silent)
+          (write-region to nil new-file nil 'silent)
+          (with-temp-buffer
+            (let ((status (call-process diff-command nil t nil "-a" old-file new-file)))
+              (unless (memq status '(0 1))
+                (error "Overleaf: diff failed (exit %s): %s" status (buffer-string))))
+            (goto-char (point-min))
+            (while (re-search-forward
+                    "^\\([0-9]+\\)\\(?:,\\([0-9]+\\)\\)?\\([acd]\\)\\([0-9]+\\)\\(?:,\\([0-9]+\\)\\)?$"
+                    nil t)
+              (let* ((l1 (string-to-number (match-string 1)))
+                     (l2 (if (match-string 2) (string-to-number (match-string 2)) l1))
+                     (kind (match-string 3))
+                     (r1 (string-to-number (match-string 4)))
+                     (r2 (if (match-string 5) (string-to-number (match-string 5)) r1)))
+                (push (list l1 (if (equal kind "a") 0 (1+ (- l2 l1)))
+                            r1 (if (equal kind "d") 0 (1+ (- r2 r1))))
+                      hunks)))))
+      (delete-file old-file)
+      (delete-file new-file))
+    (nreverse hunks)))
+
+(defun overleaf--line-starts (text)
+  "Return a vector of the offsets at which each line of TEXT starts."
+  (let ((starts (list 0)) (i 0))
+    (while (setq i (string-search "\n" text i))
+      (push (setq i (1+ i)) starts))
+    (vconcat (nreverse starts))))
+
+(defun overleaf--diff-ops (from to)
+  "Return small sequential ops that turn the text FROM into TO, or nil.
+Line hunks from diff are narrowed to the characters that changed."
+  (let* ((hunks (ignore-errors (overleaf--line-hunks from to)))
+         (old-starts (overleaf--line-starts from))
+         (new-starts (overleaf--line-starts to))
+         (range (lambda (starts text start count)
+                  ;; With COUNT 0, START is the line before the empty range.
+                  (let ((beg (if (zerop count)
+                                 (if (< start (length starts)) (aref starts start) (length text))
+                               (aref starts (1- start))))
+                        (end-line (+ (if (zerop count) start (1- start)) count)))
+                    (cons beg (if (< end-line (length starts)) (aref starts end-line) (length text))))))
+         (ops nil))
+    ;; Bottom-up, so each op leaves the positions of the next one intact.
+    (pcase-dolist (`(,os ,oc ,ns ,nc) (reverse hunks))
+      (pcase-let* ((`(,ob . ,oe) (funcall range old-starts from os oc))
+                   (`(,nb . ,ne) (funcall range new-starts to ns nc))
+                   (old (substring from ob oe))
+                   (new (substring to nb ne))
+                   (`(,prefix . ,suffix) (overleaf--common-affix-lengths old new))
+                   (deleted (substring old prefix (- (length old) suffix)))
+                   (inserted (substring new prefix (- (length new) suffix))))
+        (unless (string-empty-p deleted)
+          (push (list :p (+ ob prefix) :d deleted) ops))
+        (unless (string-empty-p inserted)
+          (push (list :p (+ ob prefix) :i inserted) ops))))
+    (setq ops (nreverse ops))
+    (cond ((equal from to) (list))
+          ((and hunks (overleaf--replay-reproduces-p from ops to)) ops))))
+
+(defun overleaf--ops-size (ops)
+  "Return how many characters OPS insert and delete."
+  (apply #'+ (mapcar (lambda (op) (length (or (plist-get op :i) (plist-get op :d) ""))) ops)))
+
+(defun overleaf--merge-without-history (server-text version)
+  "Merge pending edits into SERVER-TEXT, at VERSION, without missed updates.
+The changes others made are the difference between the pending edits'
+base and SERVER-TEXT; apply that underneath the pending edits like a
+remote update.  The in-flight update reached the server if that makes
+the difference smaller.  Return non-nil on success."
+  (let* ((base overleaf--reconnect-base-text)
+         (inflight (cl-mapcan (lambda (u) (copy-sequence (overleaf--update-edits u)))
+                              overleaf--edits-in-flight))
+         (without (overleaf--diff-ops base server-text))
+         (with (and inflight
+                    (let ((sent (ignore-errors (overleaf--apply-ops-to-text base inflight))))
+                      (and sent (cons sent (overleaf--diff-ops sent server-text))))))
+         (without-ok (or without (equal base server-text)))
+         (with-ok (and with (or (cdr with) (equal (car with) server-text))))
+         (reached (and with-ok
+                       (or (not without-ok)
+                           (< (overleaf--ops-size (cdr with)) (overleaf--ops-size without)))))
+         (missed (if reached (cdr with) without))
+         (missed-base (if reached (car with) base)))
+    (when (or reached without-ok)
+      (setq overleaf--edit-queue (if reached
+                                     overleaf--edit-queue
+                                   (append inflight overleaf--edit-queue))
+            overleaf--edits-in-flight nil)
+      (when missed
+        (overleaf--apply-changes (overleaf--convert-op-positions missed missed-base t)
+                                 version nil nil t))
+      (equal (ignore-errors
+               (overleaf--text-before-ops overleaf--edit-queue (overleaf--buffer-string)))
+             server-text))))
+
 (defun overleaf--parse-join-doc (message)
   "Parse the joinDoc acknowledgment MESSAGE.
 Its arguments are [error, lines, version, ops, ranges].  Return a plist
@@ -793,7 +915,9 @@ with :lines, :version and :ops, or with :error; nil for other messages."
                      (progn
                        (if overleaf--join-from-version
                            ;; The server no longer has the missed updates.
-                           (overleaf--send-join-doc ws)
+                           (progn
+                             (setq-local overleaf--join-lost-history t)
+                             (overleaf--send-join-doc ws))
                          (overleaf--warn "Could not join the document: %S"
                                          (plist-get joined :error)))
                        nil)))
@@ -809,8 +933,11 @@ with :lines, :version and :ops, or with :error; nil for other messages."
                                (buffer-substring-no-properties (point-min) (point-max))))
                  ;; Rebase pending edits over the updates we missed, like
                  ;; any remote update; this needs no reload at all.
-                 (caught-up (and overleaf--join-from-version
-                                 (overleaf--catch-up (plist-get joined :ops) server-text)))
+                 (caught-up (if overleaf--join-from-version
+                                (overleaf--catch-up (plist-get joined :ops) server-text)
+                              (and overleaf--join-lost-history
+                                   overleaf--reconnect-base-text
+                                   (overleaf--merge-without-history server-text version))))
                  ;; Otherwise replay pending edits whose replay onto
                  ;; SERVER-TEXT reproduces LOCAL-TEXT, or fall back to the
                  ;; backup and conflict path.
@@ -863,7 +990,8 @@ with :lines, :version and :ops, or with :error; nil for other messages."
                (current-buffer) local-text)))
             (setq-local overleaf--reconnect-pending-ops nil
                         overleaf--reconnect-base-text nil
-                        overleaf--join-from-version nil))
+                        overleaf--join-from-version nil
+                        overleaf--join-lost-history nil))
 
           (overleaf--set-version version)
           (setq-local overleaf--server-version (1+ version))
@@ -2541,10 +2669,10 @@ this to replay the edits automatically when it is safe to do so."
     (setq-local overleaf--reconnect-pending-ops
                 (append inflight (copy-sequence overleaf--edit-queue))
                 overleaf--reconnect-inflight-count (length inflight)
-                ;; Without pending edits there is no baseline, which also
-                ;; marks a first download as such.
+                ;; A buffer that never joined has no baseline, which marks
+                ;; its download as a first one.
                 overleaf--reconnect-base-text
-                (and overleaf--reconnect-pending-ops
+                (and overleaf--server-version
                      (ignore-errors
                        (overleaf--text-before-ops overleaf--reconnect-pending-ops
                                                   (overleaf--buffer-string)))))))

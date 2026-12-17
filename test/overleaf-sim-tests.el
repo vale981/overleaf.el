@@ -324,8 +324,11 @@ Nothing reaches a disconnected client."
   "The joinDoc acknowledgment: lines as UTF-8 bytes, the version, and the
 updates since FROM-VERSION.  Updates from before the simulation are gone,
 as old history is on a real server."
-  (if (and from-version (< from-version 3))
-      "6:::1+[{\"message\":\"missing ops\"}]"
+  (if (and from-version
+           (< from-version (max 3 (- (oe-sim-server-version server)
+                                     (or (plist-get oe-sim--options :history) 20)))))
+      ;; Like Overleaf, only recent history is kept.
+      "6:::1+[{\"message\":\"doc updater could not load requested ops\"}]"
     (format "6:::1+[null,%s,%d,%s,{}]"
             (json-encode
              (vconcat (mapcar (lambda (line)
@@ -569,6 +572,11 @@ backup counts as a failure."
 (ert-deftest oe-sim-everything-at-once ()
   (oe-sim-check (number-sequence 1 60) :clients 3 :steps 80
                 :undo t :narrow t :noise t :reconnect t :track-changes t :strict t))
+
+(ert-deftest oe-sim-reconnects-merge-after-history-is-gone ()
+  ;; The server keeps little history, so rejoining mostly finds the missed
+  ;; updates gone; pending edits must still merge without a conflict.
+  (oe-sim-check (number-sequence 1 80) :clients 3 :steps 80 :reconnect t :strict t :history 1))
 
 (provide 'overleaf-sim-tests)
 ;;; overleaf-sim-tests.el ends here

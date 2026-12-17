@@ -9,7 +9,8 @@
      (insert ,text)
      (setq-local overleaf--buffer (current-buffer))
      (setq-local overleaf--buffer-before-edit-queue ,text)
-     (setq-local overleaf--doc-version 0)
+     (setq-local overleaf--doc-version 0
+                 overleaf--server-version 1)
      (buffer-enable-undo)
      (setq buffer-undo-list nil)
      ,@body))
@@ -703,6 +704,51 @@
       (should (= (point) 7))
       (overleaf-queue-pending-edit (current-buffer))
       (should (equal overleaf--edit-queue '((:p 1 :i "a\nb\nc")))))))
+
+(ert-deftest oe-merge-result-is-sent-as-small-edits ()
+  ;; `replace-buffer-contents' announces a single change of the whole
+  ;; buffer, which would be sent as deleting and reinserting everything.
+  (cl-letf (((symbol-function 'websocket-openp) (lambda (_) t)))
+    (let ((doc (mapconcat (lambda (i) (format "line %d" i)) (number-sequence 1 200) "\n")))
+      (oe-buffer doc
+        (oe-hooks)
+        (let ((target (current-buffer)))
+          (with-temp-buffer
+            ;; Two changes far apart: everything between them is unchanged.
+            (insert (replace-regexp-in-string
+                     "line 190$" "LINE 190" (replace-regexp-in-string "line 10$" "LINE 10" doc)))
+            (overleaf--sync-surgically (current-buffer) target)))
+        (overleaf-queue-pending-edit (current-buffer))
+        (should (string-match-p "LINE 10\nline 11" (buffer-string)))
+        (should (string-match-p "LINE 190" (buffer-string)))
+        (should (< (overleaf--ops-size overleaf--edit-queue) 40))))))
+
+(defun oe-merge-lost-history (inflight-reached)
+  "Rejoin after the server lost the history; return the merged text.
+Locally \"L\" was in flight and \"Q\" queued; someone else prepended
+\"R\".  INFLIGHT-REACHED says whether the server applied \"L\"."
+  (oe-joined "abc" 5
+    (cl-letf (((symbol-function 'websocket-send-text) #'ignore))
+      (goto-char 2) (insert "L")
+      (overleaf-queue-pending-edit (current-buffer))
+      (setq-local overleaf--edits-in-flight
+                  (list (make-overleaf--update :edits overleaf--edit-queue))
+                  overleaf--edit-queue nil
+                  overleaf--buffer-before-edit-queue (buffer-string))
+      (goto-char (point-max)) (insert "Q")
+      (overleaf--capture-reconnect-state)
+      (setq-local overleaf--doc-version -2 buffer-read-only t)
+      (overleaf--send-join-doc 'ws overleaf--reconnect-version)
+      (overleaf--handle-initial-load 'ws "6:::1+[{\"message\":\"doc updater could not load requested ops\"}]")
+      (overleaf--handle-initial-load
+       'ws (format "6:::1+[null,[\"%s\"],40,[],{}]" (if inflight-reached "RaLbc" "Rabc")))
+      (list (buffer-string) overleaf--edit-queue))))
+
+(ert-deftest oe-rejoin-merges-when-history-is-gone ()
+  (cl-letf (((symbol-function 'overleaf--save-local-backup)
+             (lambda (_) (error "Unexpected conflict"))))
+    (should (equal (oe-merge-lost-history t) '("RaLbcQ" ((:p 5 :i "Q")))))
+    (should (equal (oe-merge-lost-history nil) '("RaLbcQ" ((:p 2 :i "L") (:p 5 :i "Q")))))))
 
 (provide 'overleaf-tests)
 ;;; overleaf-tests.el ends here
