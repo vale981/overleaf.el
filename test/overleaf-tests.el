@@ -122,7 +122,6 @@
 
 (ert-deftest oe-13-reconnect-captures-pending-ops ()
   (oe-buffer "aLbc"
-    (setq-local overleaf--last-good-state "abc")
     (setq-local overleaf--edit-queue '((:p 1 :i "L")))
     (overleaf--capture-reconnect-state)
     (should (equal overleaf--reconnect-base-text "abc"))
@@ -419,6 +418,44 @@
           (should (= (length sent) 2))
           (should (string-match-p "\"v\":2," (car sent))))))))
 
+(ert-deftest oe-join-doc-line-resembling-json ()
+  ;; A line containing "]," and a digit used to end the regexp's match early.
+  (with-temp-buffer
+    (setq-local overleaf--buffer (current-buffer))
+    (cl-letf (((symbol-function 'run-with-timer) #'ignore))
+      (overleaf--handle-initial-load nil "6:::1+[null,[\"$x\\\\in[0,1],2$\",\"null,[\\\"a\\\"],3\"],7,[],{}]"))
+    (should (equal (buffer-string) "$x\\in[0,1],2$\nnull,[\"a\"],3"))
+    (should (= overleaf--doc-version 6))))
+
+(ert-deftest oe-astral-flush-while-narrowed ()
+  (cl-letf (((symbol-function 'websocket-openp) (lambda (_) t))
+            ((symbol-function 'overleaf--connected-p) (lambda () t))
+            ((symbol-function 'overleaf--send-position-update) #'ignore))
+    (oe-buffer "𝑠ab"
+      (let ((sent nil))
+        (cl-letf (((symbol-function 'websocket-send-text) (lambda (_ text) (setq sent text))))
+          (oe-hooks)
+          (narrow-to-region 2 4)
+          (goto-char (point-max))
+          (insert "c")
+          (overleaf--flush-edit-queue (current-buffer)))
+        (should (string-match-p (regexp-quote "\"op\":[{\"p\":4,\"i\":\"c\"}]") sent))))))
+
+(ert-deftest oe-reconnect-after-lost-acknowledgment ()
+  ;; The server applied the in-flight "L" but the acknowledgment was lost;
+  ;; only the queued "Q" must be replayed, without a conflict.
+  (oe-buffer "aLbcQ"
+    (setq-local overleaf--edits-in-flight (list (make-overleaf--update :edits '((:p 1 :i "L"))))
+                overleaf--edit-queue '((:p 4 :i "Q")))
+    (overleaf--capture-reconnect-state)
+    (should (equal overleaf--reconnect-base-text "abc"))
+    (let ((conflict nil))
+      (cl-letf (((symbol-function 'run-with-timer) (lambda (&rest _) (setq conflict t))))
+        (overleaf--handle-initial-load nil "6:::1+[null,[\"aLbc\"],9,[],{}]"))
+      (should-not conflict)
+      (should (equal (buffer-string) "aLbcQ"))
+      (should (equal overleaf--edit-queue '((:p 4 :i "Q")))))))
+
 (provide 'overleaf-tests)
 ;;; overleaf-tests.el ends here
 
@@ -485,7 +522,6 @@
      (setq-local overleaf-url "https://overleaf.invalid"
                  overleaf-project-id "test-project"
                  overleaf-document-id "test-document"
-                 overleaf--last-good-state "abc"
                  overleaf--edit-queue (copy-tree '((:p 3 :i "L"))))
      (let ((overleaf-cookies "test-only") requests timers)
        (cl-letf (((symbol-function 'overleaf--get-cookies) (lambda () "test-only"))

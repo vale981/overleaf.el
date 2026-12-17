@@ -378,12 +378,6 @@ See `overleaf--edit-queue'.")
 (defvar-local overleaf--buffer-before-edit-queue ""
   "The contents of the buffer before any edits were queued.")
 
-(defvar-local overleaf--last-good-state nil
-  "The buffer text as of the last time it was fully synced with overleaf,
-i.e.\\= the last time both `overleaf--edit-queue' and
-`overleaf--edits-in-flight' were empty.  Used to detect, on reconnect,
-whether the server document changed while we were disconnected.")
-
 (defvar-local overleaf--reconnect-pending-ops nil
   "Local edits captured across a reconnect, for automatic replay.
 Set by `overleaf--capture-reconnect-state' right before
@@ -392,10 +386,15 @@ Set by `overleaf--capture-reconnect-state' right before
 `overleaf--handle-initial-load'.")
 
 (defvar-local overleaf--reconnect-base-text nil
-  "The value of `overleaf--last-good-state' captured across a reconnect.
-Paired with `overleaf--reconnect-pending-ops'; replay is only safe
-when this matches the freshly rejoined server text, i.e.\\= nobody
-else changed the document while we were disconnected.")
+  "The server text that `overleaf--reconnect-pending-ops' apply to.
+Replaying all of them is only safe when this matches the freshly
+rejoined server text, i.e.\\= nobody else changed the document while we
+were disconnected.")
+
+(defvar-local overleaf--reconnect-inflight-count 0
+  "How many of `overleaf--reconnect-pending-ops' were in flight.
+The server may have applied them even though the acknowledgment was
+lost with the connection.")
 
 (defvar-local overleaf--history nil
   "An list that relates version numbers to the buffer text at that version.
@@ -712,41 +711,39 @@ in BSD and GNU diff.  Widen both buffers for the duration of the merge."
                  expected-text))
     (error nil)))
 
+(defun overleaf--parse-join-doc (message)
+  "Return (LINES . VERSION) from the joinDoc acknowledgment MESSAGE, or nil.
+The acknowledgment's arguments are [error, lines, version, ops, ranges]."
+  (when-let* (((string-match "\\`6:::[0-9]+\\+" message))
+              (args (ignore-errors
+                      (json-parse-string (substring message (match-end 0))
+                                         :array-type 'list :null-object nil)))
+              ((consp args))
+              (lines (nth 1 args))
+              ((and (listp lines) (seq-every-p #'stringp lines)))
+              (version (nth 2 args))
+              ((integerp version)))
+    (cons lines version)))
+
 (defun overleaf--handle-initial-load (ws message)
   "Handle the initial document load message (ID 6)."
   (save-match-data
-    ;; Type 6 also carries ordinary acknowledgments.  A failed search leaves
-    ;; match data from the Socket.IO header intact; only read captures when
-    ;; this payload actually contains a document and its version.
-    (when-let* ((doc (and
-                       (string-match "null,\\(\\[.*?\\]\\),\\([0-9]+\\)" message)
-                       (match-string 1 message)))
-                (version (1- (string-to-number (match-string 2 message))))
+    ;; Type 6 also carries ordinary acknowledgments; only the joinDoc
+    ;; one carries document lines and a version.
+    (when-let* ((joined (overleaf--parse-join-doc message))
+                (version (1- (cdr joined)))
                 (overleaf--is-overleaf-change t))
-      (when doc
+      (progn
         (let ((hash (and (not (buffer-modified-p))
                          (save-restriction (widen) (buffer-hash)))))
           (setq-local buffer-read-only nil)
-          (let* ((server-text (overleaf--decode-utf8 (string-join (json-parse-string doc) "\n")))
+          (let* ((server-text (overleaf--decode-utf8 (string-join (car joined) "\n")))
                  (local-text (save-restriction
                                (widen)
                                (buffer-substring-no-properties (point-min) (point-max))))
-                 ;; Safe only when nobody else changed the document while we
-                 ;; were disconnected: our pending ops are position-based
-                 ;; against `overleaf--reconnect-base-text', so replaying them
-                 ;; on top of a server text that has since moved on would
-                 ;; land at the wrong places.
-                 ;; Also require that replaying the ops onto the base text
-                 ;; actually reproduces LOCAL-TEXT: if the ops no longer apply
-                 ;; (our bookkeeping desynced) or don't account for every local
-                 ;; change (e.g. edits made while the socket was closed are
-                 ;; never queued), replaying would error out or silently drop
-                 ;; those edits -- use the backup + conflict path instead.
-                 (auto-replay (and overleaf--reconnect-pending-ops
-                                   overleaf--reconnect-base-text
-                                   (string= overleaf--reconnect-base-text server-text)
-                                   (overleaf--replay-reproduces-p
-                                    server-text overleaf--reconnect-pending-ops local-text)))
+                 ;; Pending edits whose replay onto SERVER-TEXT reproduces
+                 ;; LOCAL-TEXT; otherwise the backup and conflict path runs.
+                 (auto-replay (overleaf--reconnect-replay-ops server-text local-text))
                  ;; A new download buffer has no local document to merge.
                  ;; An empty visited file or a reconnect can represent an
                  ;; intentional deletion, so those still need conflict checks.
@@ -780,10 +777,9 @@ in BSD and GNU diff.  Widen both buffers for the duration of the merge."
                   overleaf--history nil
                   overleaf--recent-updates nil)
             (overleaf--reset-buffer-to server-text)
-            (setq-local overleaf--last-good-state server-text)
             (cond
              (auto-replay
-              (setq-local overleaf--edit-queue (overleaf--apply-changes-internal overleaf--reconnect-pending-ops :record-undo))
+              (setq-local overleaf--edit-queue (overleaf--apply-changes-internal auto-replay :record-undo))
               (overleaf--message "Reconnected; replaying %d pending edit(s)" (length overleaf--edit-queue)))
              (needs-merge
               (run-with-timer
@@ -1385,12 +1381,6 @@ REMOTE-P distinguishes a remote empty operation from our own acknowledgment."
                (setq-local buffer-read-only t)
                (overleaf-connect)))))))
 
-    ;; Only a known-good baseline (nothing of ours outstanding) is safe to
-    ;; replay pending edits against after a reconnect; see
-    ;; `overleaf--capture-reconnect-state'.
-    (unless (or overleaf--edits-in-flight overleaf--edit-queue)
-      (setq-local overleaf--last-good-state (overleaf--buffer-string)))
-
     (overleaf--update-modeline)))
 
 ;;;; Misc
@@ -1802,7 +1792,7 @@ Mainly used to detect switchover between deletion and insertion."
         ;; would include our own unacknowledged predecessor.
         (when (and (overleaf--connected-p) overleaf--edit-queue
                    (not overleaf--edits-in-flight))
-          (let ((buf-string (overleaf--buffer-string (point-min) (point-max)))
+          (let ((buf-string (overleaf--buffer-string))
                 (next-version (1+ overleaf--doc-version))
                 (edits (mapcar #'copy-sequence overleaf--edit-queue))
                 (hash (overleaf--get-hash)))
@@ -2336,12 +2326,25 @@ the buffer, including edits made while waiting for a retry.  Paired with
 this to replay the edits automatically when it is safe to do so."
   ;; Include the edit still being coalesced (not yet in the queue).
   (overleaf-queue-pending-edit (current-buffer))
-  (setq-local overleaf--reconnect-base-text overleaf--last-good-state)
-  (setq-local overleaf--reconnect-pending-ops
-              (append
-               (cl-mapcan (lambda (u) (copy-sequence (overleaf--update-edits u)))
-                          overleaf--edits-in-flight)
-               (copy-sequence overleaf--edit-queue))))
+  (let ((inflight (cl-mapcan (lambda (u) (copy-sequence (overleaf--update-edits u)))
+                             overleaf--edits-in-flight)))
+    (setq-local overleaf--reconnect-pending-ops
+                (append inflight (copy-sequence overleaf--edit-queue))
+                overleaf--reconnect-inflight-count (length inflight)
+                overleaf--reconnect-base-text
+                (ignore-errors
+                  (overleaf--text-before-ops overleaf--reconnect-pending-ops
+                                             (overleaf--buffer-string))))))
+
+(defun overleaf--reconnect-replay-ops (server-text local-text)
+  "Return the captured edits that turn SERVER-TEXT into LOCAL-TEXT, or nil.
+The update in flight when the connection dropped may or may not have
+reached the server, so the edits to replay depend on SERVER-TEXT."
+  (when-let* ((ops (if (equal overleaf--reconnect-base-text server-text)
+                       overleaf--reconnect-pending-ops
+                     (nthcdr overleaf--reconnect-inflight-count
+                             overleaf--reconnect-pending-ops))))
+    (and (overleaf--replay-reproduces-p server-text ops local-text) ops)))
 
 (defun overleaf--connection-request (buffer token url cookies then)
   "Request URL asynchronously for BUFFER and TOKEN, using COOKIES and THEN."
