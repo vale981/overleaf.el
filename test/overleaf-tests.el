@@ -123,7 +123,8 @@
 
 (ert-deftest oe-13-reconnect-captures-pending-ops ()
   (oe-buffer "aLbc"
-    (setq-local overleaf--edit-queue '((:p 1 :i "L")))
+    (setq-local overleaf--edit-queue '((:p 1 :i "L"))
+                overleaf--buffer-before-edit-queue "abc")
     (overleaf--capture-reconnect-state)
     (should (equal overleaf--reconnect-base-text "abc"))
     (should (overleaf--replay-reproduces-p overleaf--reconnect-base-text
@@ -384,6 +385,68 @@
       (should (equal (buffer-string) "eh"))
       (should (equal (oe-strict-apply "abcdefgh" overleaf--edit-queue) "eh")))))
 
+(ert-deftest oe-comment-region-over-astral-text ()
+  ;; `combine-change-calls' runs the change hooks without inhibiting
+  ;; them, so replacing 𝑠 there must not count as a change of its own.
+  (cl-letf (((symbol-function 'websocket-openp) (lambda (_) t)))
+    (oe-buffer "Hello 𝑠 world\n"
+      (oe-hooks)
+      (dlet ((comment-start "% ") (comment-start-skip "%+ *") (comment-end ""))
+        (comment-region 1 12))
+      (overleaf-queue-pending-edit (current-buffer))
+      (should (equal (buffer-string) "% Hello �� wor\nld\n"))
+      (should (equal (oe-strict-apply "Hello 𝑠 world\n" overleaf--edit-queue)
+                     (buffer-string))))))
+
+(ert-deftest oe-revert-deletes-once ()
+  ;; `insert-file-contents' with REPLACE reports an extra empty change.
+  (cl-letf (((symbol-function 'websocket-openp) (lambda (_) t)))
+    (oe-buffer "one two three\n"
+      (oe-hooks)
+      (let ((file (make-temp-file "overleaf-revert" nil nil "one three\n")))
+        (unwind-protect
+            (let ((coding-system-for-read 'utf-8-unix))
+              (insert-file-contents file nil nil nil t))
+          (delete-file file)))
+      (overleaf-queue-pending-edit (current-buffer))
+      (should (equal (buffer-string) "one three\n"))
+      (should (equal (oe-strict-apply "one two three\n" overleaf--edit-queue)
+                     (buffer-string))))))
+
+(defmacro oe-with-sent-update (&rest body)
+  "Run BODY with flushing stubbed; the sent message is in ``sent``."
+  (declare (indent 0))
+  `(let ((sent nil))
+     (cl-letf (((symbol-function 'websocket-openp) (lambda (_) t))
+               ((symbol-function 'overleaf--connected-p) (lambda () t))
+               ((symbol-function 'overleaf--send-position-update) #'ignore)
+               ((symbol-function 'websocket-send-text) (lambda (_ text) (setq sent text))))
+       ,@body)))
+
+(ert-deftest oe-flush-repairs-misreported-change ()
+  ;; `uncomment-region' removes "% " but reports a one-character change.
+  (oe-with-sent-update
+    (oe-buffer "a\n% b\n"
+      (oe-hooks)
+      (dlet ((comment-start "% ") (comment-start-skip "%+ *") (comment-end ""))
+        (uncomment-region 1 4))
+      (should (equal (buffer-string) "a\nb\n"))
+      (overleaf--flush-edit-queue (current-buffer))
+      (should (string-match-p (regexp-quote "\"op\":[{\"p\":2,\"d\":\"% \"}]") sent)))))
+
+(ert-deftest oe-flush-sends-unseen-changes-as-overleaf-stores-them ()
+  ;; A change made with the hooks bypassed is still sent, and text that
+  ;; Overleaf would alter is altered in the buffer as well.
+  (oe-with-sent-update
+    (oe-buffer "a\n"
+      (oe-hooks)
+      (let ((inhibit-modification-hooks t))
+        (goto-char (point-max))
+        (insert "𝑠"))
+      (overleaf--flush-edit-queue (current-buffer))
+      (should (equal (buffer-string) "a\n��"))
+      (should (string-match-p (regexp-quote "\"op\":[{\"p\":2,\"i\":\"��\"}]") sent)))))
+
 (ert-deftest oe-replacement-sends-only-changed-text ()
   ;; Re-sending the unchanged 𝑠 would make the server replace it with ��.
   (cl-letf (((symbol-function 'websocket-openp) (lambda (_) t)))
@@ -447,7 +510,8 @@
   ;; only the queued "Q" must be replayed, without a conflict.
   (oe-buffer "aLbcQ"
     (setq-local overleaf--edits-in-flight (list (make-overleaf--update :edits '((:p 1 :i "L"))))
-                overleaf--edit-queue '((:p 4 :i "Q")))
+                overleaf--edit-queue '((:p 4 :i "Q"))
+                overleaf--buffer-before-edit-queue "aLbc")
     (overleaf--capture-reconnect-state)
     (should (equal overleaf--reconnect-base-text "abc"))
     (let ((conflict nil))
@@ -858,7 +922,8 @@ Locally \"L\" was in flight and \"Q\" queued; someone else prepended
      (setq-local overleaf-url "https://overleaf.invalid"
                  overleaf-project-id "test-project"
                  overleaf-document-id "test-document"
-                 overleaf--edit-queue (copy-tree '((:p 3 :i "L"))))
+                 overleaf--edit-queue (copy-tree '((:p 3 :i "L")))
+                 overleaf--buffer-before-edit-queue "abc")
      (let ((overleaf-cookies "test-only") requests timers)
        (cl-letf (((symbol-function 'overleaf--get-cookies) (lambda () "test-only"))
                  ((symbol-function 'plz)
@@ -1011,6 +1076,7 @@ Locally \"L\" was in flight and \"Q\" queued; someone else prepended
   (oe-with-connection-test
     (erase-buffer) (insert "abcFL")
     (setq overleaf--edit-queue (list (list :p 4 :i "L"))
+          overleaf--buffer-before-edit-queue "abcF"
           overleaf--edits-in-flight
           (list (make-overleaf--update :edits (list (list :p 3 :i "F")))))
     (overleaf-connect)

@@ -179,6 +179,23 @@ Fail on warnings, conflicts or prompts, and restore the document after."
             (overleaf--flush-edit-queue buffer))
           (accept-process-output nil 0.02))))))
 
+(ert-deftest oe-live-editing-commands ()
+  ;; Mostly deleting Emacs commands, some of which misreport their
+  ;; changes to the change hooks.
+  (oe-live-session (a b)
+    (let ((state (cl-make-random-state 777))
+          (oe-sim--server (make-oe-sim-server)))
+      (dotimes (_ 80)
+        (let ((buffer (if (zerop (cl-random 2 state)) a b)))
+          (with-current-buffer buffer
+            (unless buffer-read-only
+              (oe-sim-command-edit state)
+              (undo-boundary)))
+          (when (zerop (cl-random 3 state))
+            (overleaf--flush-edit-queue buffer))
+          (accept-process-output nil 0.02)))
+      (should-not (oe-sim-server-errors oe-sim--server)))))
+
 (ert-deftest oe-live-reconnect-replays-pending-edits ()
   (oe-live-session (a)
     (with-current-buffer a

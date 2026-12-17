@@ -219,7 +219,7 @@ Nothing reaches a disconnected client."
 (defvar oe-sim--timers nil
   "Timers the client scheduled, as (FUNCTION . ARGS), fired by the driver.")
 (defvar oe-sim--options nil
-  "Extra event kinds: :undo, :narrow, :reconnect, :noise.")
+  "Extra event kinds: :undo, :narrow, :reconnect, :noise, :commands.")
 
 (defun oe-sim-make-client (server n track-changes)
   (let* ((ws (intern (format "oe-sim-ws-%d" n)))
@@ -318,6 +318,97 @@ Nothing reaches a disconnected client."
            (goto-char pos)
            (insert (oe-sim-random-string state)))))))
 
+;;;; Editing commands
+
+(defconst oe-sim-command-text
+  "Some  text,\twith 𝑠 \"q\" {x}\n\n  indented 中文\n\n\nfoo foo\nfoo foo\n"
+  "Text added when the buffer runs low, so the commands have material.")
+
+(defun oe-sim-command-region (state)
+  (let ((a (+ (point-min) (cl-random (1+ (- (point-max) (point-min))) state)))
+        (b (+ (point-min) (cl-random (1+ (- (point-max) (point-min))) state))))
+    (cons (min a b) (max a b))))
+
+(defun oe-sim-command-edit (state)
+  "Run one random Emacs editing command, mostly deleting, in the current buffer.
+These change the buffer in ways simple insertions and deletions do not:
+several changes per command, `combine-change-calls', reverting."
+  (unless buffer-read-only
+    (when (< (- (point-max) (point-min)) 20)
+      (save-excursion (goto-char (point-max)) (insert oe-sim-command-text)))
+    (goto-char (+ (point-min) (cl-random (1+ (- (point-max) (point-min))) state)))
+    (pcase-let ((`(,beg . ,end) (oe-sim-command-region state))
+                (kill-ring nil)
+                (last-command nil)
+                (comment-start "% ") (comment-start-skip "%+ *") (comment-end "")
+                (kind (cl-random 24 state)))
+      (condition-case err
+          (pcase kind
+            (0 (dotimes (_ (1+ (cl-random 8 state))) (unless (bobp) (delete-char -1))))
+            (1 (dotimes (_ (1+ (cl-random 8 state))) (unless (eobp) (delete-char 1))))
+            (2 (kill-word (1+ (cl-random 3 state))))
+            (3 (backward-kill-word (1+ (cl-random 3 state))))
+            (4 (if (zerop (cl-random 2 state)) (kill-line) (kill-whole-line)))
+            (5 (funcall (nth (cl-random 4 state) '(delete-horizontal-space just-one-space
+                                                    cycle-spacing fixup-whitespace))))
+            (6 (if (zerop (cl-random 2 state)) (delete-blank-lines) (delete-indentation)))
+            (7 (delete-trailing-whitespace beg end))
+            (8 (zap-to-char 1 (aref "o ex\n" (cl-random 5 state))))
+            (9 (flush-lines "o" beg end))
+            (10 (save-excursion
+                  (goto-char beg)
+                  (while (re-search-forward "[ \t]+\\|o" end t) (replace-match ""))))
+            (11 (let ((fill-column (+ 5 (cl-random 20 state)))) (fill-region beg end)))
+            (12 (if (zerop (cl-random 2 state)) (delete-rectangle beg end) (kill-rectangle beg end)))
+            (13 (delete-duplicate-lines beg end))
+            (14 (if (zerop (cl-random 2 state)) (untabify beg end) (tabify beg end)))
+            (15 (backward-delete-char-untabify (1+ (cl-random 3 state))))
+            (16 (funcall (nth (cl-random 3 state) '(transpose-chars transpose-words transpose-lines)) 1))
+            (17 (let ((text (buffer-string)) (target (current-buffer)))
+                  (with-temp-buffer
+                    (insert text)
+                    (delete-region (1+ (cl-random (1+ (buffer-size)) state)) (point-max))
+                    (insert (oe-sim-random-string state))
+                    (let ((source (current-buffer)))
+                      (with-current-buffer target (replace-buffer-contents source))))))
+            (18 (let ((file (make-temp-file "oe-sim")) (text (buffer-string)))
+                  (unwind-protect
+                      (progn
+                        (with-temp-file file
+                          (insert text)
+                          (let ((a (1+ (cl-random (1+ (buffer-size)) state))))
+                            (delete-region a (min (point-max) (+ a (cl-random 10 state))))))
+                        (let ((coding-system-for-read 'utf-8-unix))
+                          (insert-file-contents file nil nil nil t)))
+                    (delete-file file))))
+            (19 (kill-new (oe-sim-random-string state))
+                (kill-new (oe-sim-random-string state))
+                (yank)
+                (let ((last-command 'yank)) (yank-pop)))
+            (20 (let ((overwrite-mode 'overwrite-mode-textual))
+                  (dotimes (_ (1+ (cl-random 5 state)))
+                    (let ((last-command-event (aref "ab𝑠 x" (cl-random 5 state))))
+                      (self-insert-command 1)))))
+            ;; `uncomment-region' may change more than it reports.
+            (21 (comment-region beg end)
+                (when (zerop (cl-random 2 state))
+                  (uncomment-region beg (min (point-max) (+ end 4)))))
+            (22 (pcase (cl-random 3 state)
+                  (0 (sort-lines nil beg end))
+                  (1 (reverse-region beg end))
+                  (2 (indent-rigidly beg end (- (cl-random 6 state) 3)))))
+            (23 (if (zerop (cl-random 4 state)) (erase-buffer) (delete-region beg end))))
+        ((beginning-of-buffer end-of-buffer user-error search-failed scan-error
+          text-read-only buffer-read-only)
+         nil)
+        (error (unless (or (string-match-p "Nothing to comment\\|two things to transpose"
+                                           (error-message-string err))
+                           ;; Emacs's own `fill-region' fails so on some comments.
+                           (and (= kind 11)
+                                (string-match-p "wrong side of point" (error-message-string err))))
+                 (push (list 'command kind (error-message-string err))
+                       (oe-sim-server-errors oe-sim--server))))))))
+
 ;;;; Connection loss, noise
 
 (defun oe-sim-join-doc-response (server &optional from-version)
@@ -406,7 +497,9 @@ the client itself requests the document."
          (kind (cl-random 10 state)))
     (pcase kind
       (0 (with-current-buffer buffer
-           (oe-sim-local-edit state)
+           (if (plist-get oe-sim--options :commands)
+               (oe-sim-command-edit state)
+             (oe-sim-local-edit state))
            (undo-boundary)))
       (1 (overleaf--flush-edit-queue buffer))
       (2 (when-let* ((msg (pop (oe-sim-server-inbox server))))
@@ -421,8 +514,10 @@ the client itself requests the document."
                  (overleaf--rebase-undo-before-command)
                  (condition-case err (undo)
                    (user-error nil)
-                   ;; Emacs refuses to undo outside the narrowed region.
-                   (error (unless (string-match-p "outside visible portion"
+                   ;; Emacs refuses to undo outside the narrowed region,
+                   ;; and an `uncomment-region' that changed more than it
+                   ;; reported.
+                   (error (unless (string-match-p "outside visible portion\\|different from the announced"
                                                   (error-message-string err))
                             (signal (car err) (cdr err))))))
                (undo-boundary)))))
@@ -572,6 +667,11 @@ backup counts as a failure."
 (ert-deftest oe-sim-everything-at-once ()
   (oe-sim-check (number-sequence 1 60) :clients 3 :steps 80
                 :undo t :narrow t :noise t :reconnect t :track-changes t :strict t))
+
+(ert-deftest oe-sim-editing-commands-converge ()
+  (oe-sim-check (number-sequence 1 100) :clients 1 :steps 60 :commands t)
+  (oe-sim-check (number-sequence 1 60) :clients 3 :steps 80 :commands t
+                :undo t :narrow t :noise t :reconnect t :strict t))
 
 (ert-deftest oe-sim-reconnects-merge-after-history-is-gone ()
   ;; The server keeps little history, so rejoining mostly finds the missed

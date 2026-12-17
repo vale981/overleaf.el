@@ -950,7 +950,8 @@ the difference smaller.  Return non-nil on success."
       (setq overleaf--edit-queue (if reached
                                      overleaf--edit-queue
                                    (append inflight overleaf--edit-queue))
-            overleaf--edits-in-flight nil)
+            overleaf--edits-in-flight nil
+            overleaf--buffer-before-edit-queue missed-base)
       (when missed
         (overleaf--apply-changes (overleaf--convert-op-positions missed missed-base t)
                                  version nil nil t))
@@ -1311,6 +1312,55 @@ every client would report the document out of sync.  Return the new END."
                   (string-match-p overleaf--astral-regexp
                                   (or (plist-get op :i) (plist-get op :d) "")))
                 ops)))
+
+(defun overleaf--text-after-ops (text ops)
+  "Return TEXT with the sequential OPS applied, or nil if one does not fit.
+Unlike `overleaf--apply-ops-to-text', a deletion must match exactly, as
+on the server."
+  (with-temp-buffer
+    (insert text)
+    (catch 'mismatch
+      (dolist (op ops (buffer-string))
+        (let* ((p (1+ (plist-get op :p)))
+               (d (plist-get op :d))
+               (end (+ p (length d))))
+          (unless (<= 1 p end (point-max)) (throw 'mismatch nil))
+          (goto-char p)
+          (cond ((not d) (insert (plist-get op :i)))
+                ((equal d (buffer-substring-no-properties p end)) (delete-region p end))
+                (t (throw 'mismatch nil))))))))
+
+(defun overleaf--check-edit-queue ()
+  "Make the edit queue turn `overleaf--buffer-before-edit-queue' into the buffer.
+The change hooks can misread a change, for instance when
+`combine-change-calls' reports a smaller region than was changed, or
+miss one made with modification hooks inhibited.  A queue that does
+not reproduce the buffer is replaced by the difference."
+  (let ((base overleaf--buffer-before-edit-queue)
+        (text (overleaf--buffer-string))
+        (target (current-buffer)))
+    (unless (equal (overleaf--text-after-ops base overleaf--edit-queue) text)
+      (overleaf--debug "Edit queue %S does not reproduce the buffer; sending the difference"
+                       overleaf--edit-queue)
+      (let* ((ops (mapcar
+                   (lambda (op)
+                     (if-let* ((i (plist-get op :i)))
+                         (list :p (plist-get op :p)
+                               :i (replace-regexp-in-string overleaf--astral-regexp "��" i t t))
+                       op))
+                   (cond ((equal base text) nil)
+                         ((overleaf--diff-ops base text))
+                         ((string-empty-p base) `((:p 0 :i ,text)))
+                         ((string-empty-p text) `((:p 0 :d ,base)))
+                         (t `((:p 0 :d ,base) (:p 0 :i ,text))))))
+             (sent (overleaf--text-after-ops base ops)))
+        ;; Overleaf replaces characters outside the BMP in insertions.
+        (unless (equal sent text)
+          (let ((overleaf--is-overleaf-change t))
+            (with-temp-buffer
+              (insert sent)
+              (overleaf--sync-surgically (current-buffer) target))))
+        (setq overleaf--edit-queue ops)))))
 
 (defun overleaf--text-before-ops (ops text)
   "Return the text that sequential OPS turned into TEXT."
@@ -1707,6 +1757,7 @@ them on top of the changes received from overleaf in the meantime.
 REMOTE-P distinguishes a remote empty operation from our own acknowledgment."
   (overleaf--debug "VERSION: %S -> %S Current: %S Edits: %S In flight: %S" last-version version overleaf--doc-version edits overleaf--edits-in-flight)
   (overleaf-queue-pending-edit)
+  (overleaf--check-edit-queue)
   (setq edits (overleaf--remote-ops-to-chars edits))
   (let ((overleaf--is-overleaf-change t))
     (if (and overleaf--edits-in-flight (not edits) (not remote-p))
@@ -1757,17 +1808,18 @@ REMOTE-P distinguishes a remote empty operation from our own acknowledgment."
                                   (overleaf--update-edits update) edits)))
                       (setq edits remote)
                       (setf (overleaf--update-edits update) local)))
-                  (when overleaf--edit-queue
-                    (pcase-let ((`(,local ,remote)
-                                 (overleaf--transform-pair overleaf--edit-queue edits)))
-                      (setq edits remote
-                            overleaf--edit-queue local)))
-
-                  (let ((applied (overleaf--apply-changes-internal edits))
-                        (base (if overleaf--edit-queue
-                                  (overleaf--text-before-ops overleaf--edit-queue
-                                                             (overleaf--buffer-string))
-                                (overleaf--buffer-string))))
+                  (let* ((base (and overleaf--edit-queue
+                                    (or (overleaf--text-after-ops
+                                         overleaf--buffer-before-edit-queue edits)
+                                        (error "Overleaf: remote edits do not fit the document"))))
+                         (applied (progn
+                                    (when overleaf--edit-queue
+                                      (pcase-let ((`(,local ,remote)
+                                                   (overleaf--transform-pair overleaf--edit-queue edits)))
+                                        (setq edits remote
+                                              overleaf--edit-queue local)))
+                                    (overleaf--apply-changes-internal edits)))
+                         (base (or base (overleaf--buffer-string))))
                     (setq saved-point (overleaf--transform-point saved-point applied))
                     (overleaf--set-version version)
                     (setq-local overleaf--server-version (1+ version))
@@ -2061,10 +2113,14 @@ The change is in the region BEGIN - END of length LENGTH to be sent to
 overleaf."
   (let ((overleaf--buffer (current-buffer)))
     (overleaf--debug "after (%i %i) %i (%i %i) %S" begin end length overleaf--last-change-begin overleaf--last-change-end overleaf--last-change-type)
-    (unless overleaf--is-overleaf-change
+    (unless (or overleaf--is-overleaf-change (and (= begin end) (zerop length)))
       (if overleaf--receiving
           (overleaf--reset-buffer-to overleaf--buffer-before-change)
-        (setq end (overleaf--replace-astral begin (overleaf--normalize-newlines begin end)))
+        ;; `combine-change-calls' runs this hook without inhibiting
+        ;; modification hooks, so the rewrite would be seen as a change
+        ;; of its own and clobber the state of this one.
+        (setq end (let ((overleaf--is-overleaf-change t))
+                    (overleaf--replace-astral begin (overleaf--normalize-newlines begin end))))
         (let ((new (overleaf--buffer-string begin end)))
 
           (unless overleaf--change-context
@@ -2208,8 +2264,8 @@ Mainly used to detect switchover between deletion and insertion."
         ;; Like ShareJS, keep at most one update in flight.  Overleaf
         ;; rebases an update over every op after its version, which
         ;; would include our own unacknowledged predecessor.
-        (when (and (overleaf--connected-p) overleaf--edit-queue
-                   (not overleaf--edits-in-flight))
+        (when (and (overleaf--connected-p) (not overleaf--edits-in-flight)
+                   (progn (overleaf--check-edit-queue) overleaf--edit-queue))
           (let ((buf-string (overleaf--buffer-string))
                 (next-version (1+ overleaf--doc-version))
                 (edits (mapcar #'copy-sequence overleaf--edit-queue))
@@ -2743,6 +2799,8 @@ the buffer, including edits made while waiting for a retry.  Paired with
 this to replay the edits automatically when it is safe to do so."
   ;; Include the edit still being coalesced (not yet in the queue).
   (overleaf-queue-pending-edit (current-buffer))
+  (when overleaf--server-version
+    (overleaf--check-edit-queue))
   (setq-local overleaf--reconnect-version overleaf--server-version)
   ;; A failed attempt has already cleared the id; keep the last real one.
   (unless (string-empty-p overleaf--user-id)
