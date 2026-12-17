@@ -130,10 +130,10 @@
 
 ;;;; Server
 
-(cl-defstruct oe-sim-client buffer ws inbox)
+(cl-defstruct oe-sim-client buffer ws inbox (connected t))
 
 (cl-defstruct oe-sim-server
-  doc (version 0) history inbox clients errors)
+  doc (version 0) history inbox clients errors conflicts)
 
 (defun oe-sim-op-to-u16 (op)
   (mapcar (lambda (c)
@@ -151,11 +151,13 @@
            op)))
 
 (defun oe-sim-send (client wire)
-  "Queue WIRE for CLIENT, encoded as a websocket text frame would be."
-  (setf (oe-sim-client-inbox client)
+  "Queue WIRE for CLIENT, encoded as a websocket text frame would be.
+Nothing reaches a disconnected client."
+  (when (oe-sim-client-connected client)
+   (setf (oe-sim-client-inbox client)
         (append (oe-sim-client-inbox client)
                 (list (make-websocket-frame :opcode 'text :completep t
-                                            :payload (encode-coding-string wire 'utf-8))))))
+                                            :payload (encode-coding-string wire 'utf-8)))))))
 
 (defun oe-sim-server-process (server sender wire)
   "Handle the Socket.IO message WIRE from SENDER like Overleaf would."
@@ -166,7 +168,7 @@
          (tc (plist-get (plist-get update :meta) :tc))
          (op (oe-sim-op-to-u16 (plist-get update :op))))
     (condition-case err
-        (progn
+        (unless (member (plist-get msg :name) '("clientPong" "clientTracking.updatePosition"))
           (unless (equal (plist-get msg :name) "applyOtUpdate")
             (error "Unexpected message %S" (plist-get msg :name)))
           (when (and tc (not (string-match-p "\\`[0-9a-f]*\\'" tc)))
@@ -206,6 +208,10 @@
 ;;;; Clients
 
 (defvar oe-sim--server nil)
+(defvar oe-sim--timers nil
+  "Timers the client scheduled, as (FUNCTION . ARGS), fired by the driver.")
+(defvar oe-sim--options nil
+  "Extra event kinds: :undo, :narrow, :reconnect, :noise.")
 
 (defun oe-sim-make-client (server n track-changes)
   (let* ((ws (intern (format "oe-sim-ws-%d" n)))
@@ -218,7 +224,8 @@
                   overleaf--websocket ws
                   overleaf--doc-version (1- (oe-sim-server-version server))
                   overleaf--buffer-before-edit-queue (buffer-string)
-                  overleaf--last-good-state (buffer-string)
+                  overleaf--user-positions (make-hash-table :test #'equal)
+                  overleaf-project-id "proj"
                   overleaf-track-changes track-changes)
       (buffer-enable-undo)
       (add-hook 'before-change-functions #'overleaf--before-change-function nil t)
@@ -236,6 +243,13 @@
      (cl-letf (((symbol-function 'websocket-openp) (lambda (_) t))
                ((symbol-function 'overleaf--send-position-update) #'ignore)
                ((symbol-function 'overleaf--update-modeline) #'ignore)
+               ((symbol-function 'run-with-timer) #'ignore)
+               ((symbol-function 'run-at-time)
+                (lambda (_ _ fn &rest args) (push (cons fn args) oe-sim--timers)))
+               ((symbol-function 'overleaf--save-local-backup)
+                (lambda (_text)
+                  (push (buffer-name) (oe-sim-server-conflicts oe-sim--server))
+                  "backup"))
                ((symbol-function 'websocket-send-text)
                 (lambda (ws text)
                   (setf (oe-sim-server-inbox oe-sim--server)
@@ -258,7 +272,8 @@
 ;;;; Random local editing
 
 (defconst oe-sim-alphabet
-  '("a" "b" "Z" " " "\n" "中" "é" "\"" "\\" ":::" "𝒩" "𝜓" "😀" "{}" "\t")
+  '("a" "b" "Z" " " "\n" "中" "é" "\"" "\\" ":::" "𝒩" "𝜓" "😀" "{}" "\t"
+    "],1" "[0,1],2" "null,")
   "Fragments for insertions: ASCII, JSON specials, CJK, and non-BMP text.")
 
 (defun oe-sim-random-string (state)
@@ -268,9 +283,9 @@
 
 (defun oe-sim-local-edit (state)
   "Perform one random user-level edit in the current buffer."
-  (let ((pos (1+ (cl-random (1+ (buffer-size)) state))))
+  (let ((pos (+ (point-min) (cl-random (1+ (- (point-max) (point-min))) state))))
     (goto-char pos)
-    (pcase (cl-random 6 state)
+    (pcase (if buffer-read-only -1 (cl-random 6 state))
       (0 (insert (oe-sim-random-string state)))
       (1 (dotimes (_ (1+ (cl-random 4 state)))
            (insert (nth (cl-random (length oe-sim-alphabet) state) oe-sim-alphabet))))
@@ -284,23 +299,108 @@
            (goto-char pos)
            (insert (oe-sim-random-string state)))))))
 
+;;;; Connection loss, noise
+
+(defun oe-sim-join-doc-response (server)
+  "The joinDoc acknowledgment: lines as UTF-8 bytes, and the version."
+  (format "6:::1+[null,%s,%d,[],{}]"
+          (json-encode
+           (vconcat (mapcar (lambda (line)
+                              (decode-coding-string (encode-coding-string line 'utf-8) 'latin-1))
+                            (split-string (oe-sim-from-u16 (oe-sim-server-doc server)) "\n"))))
+          (oe-sim-server-version server)))
+
+(defun oe-sim-disconnect (server client state)
+  "Drop CLIENT's connection.  Its unprocessed messages are lost or processed."
+  (let ((mine (seq-filter (lambda (m) (eq (car m) client)) (oe-sim-server-inbox server))))
+    (setf (oe-sim-server-inbox server)
+          (seq-remove (lambda (m) (eq (car m) client)) (oe-sim-server-inbox server))
+          (oe-sim-client-connected client) nil
+          (oe-sim-client-inbox client) nil)
+    (dolist (m mine)
+      (when (zerop (cl-random 2 state))
+        (oe-sim-server-process server (car m) (cdr m)))))
+  (with-current-buffer (oe-sim-client-buffer client)
+    (overleaf--on-close overleaf--websocket)))
+
+(defun oe-sim-reconnect (server client)
+  "Reconnect CLIENT the way `overleaf--start-connection' and joinDoc do."
+  (let ((ws (oe-sim-client-ws client)) (buffer (oe-sim-client-buffer client)))
+    (with-current-buffer buffer
+      (overleaf--capture-reconnect-state)
+      (setq buffer-read-only t
+            overleaf--doc-version -2
+            overleaf--websocket ws
+            overleaf--user-positions (make-hash-table :test #'equal)))
+    (puthash ws buffer overleaf--ws->buffer-table)
+    (setf (oe-sim-client-connected client) t)
+    (oe-sim-send client (oe-sim-join-doc-response server))))
+
+(defun oe-sim-noise (client state)
+  "Send CLIENT a message unrelated to its document's content."
+  (oe-sim-send
+   client
+   (concat "5:::"
+           (pcase (cl-random 3 state)
+             (0 (json-encode '(:name "otUpdateApplied"
+                               :args [(:doc "other" :op [(:p 0 :i "zz")] :v 1 :lastV 0 :hash "x")])))
+             (1 (json-encode `(:name "clientTracking.clientUpdated"
+                               :args [(:id "u1" :name "Ann" :email "ann@example.org"
+                                       :row ,(cl-random 4 state) :column ,(cl-random 8 state)
+                                       :doc_id "doc")])))
+             (2 (json-encode '(:name "serverPing" :args [(:timestamp 1)])))))))
+
+(defun oe-sim-fire-timers ()
+  (let ((timers (reverse oe-sim--timers)))
+    (setq oe-sim--timers nil)
+    (dolist (timer timers) (apply (car timer) (cdr timer)))
+    timers))
+
 ;;;; Driver
 
 (defun oe-sim-step (server state)
-  "Perform one random event.  Return nil when nothing could be done."
+  "Perform one random event."
   (let* ((clients (oe-sim-server-clients server))
-         (client (nth (cl-random (length clients) state) clients)))
-    (pcase (cl-random 4 state)
-      (0 (with-current-buffer (oe-sim-client-buffer client)
-           (oe-sim-local-edit state))
-         t)
-      (1 (overleaf--flush-edit-queue (oe-sim-client-buffer client)) t)
+         (client (nth (cl-random (length clients) state) clients))
+         (buffer (oe-sim-client-buffer client))
+         (kind (cl-random 10 state)))
+    (pcase kind
+      (0 (with-current-buffer buffer
+           (oe-sim-local-edit state)
+           (undo-boundary)))
+      (1 (overleaf--flush-edit-queue buffer))
       (2 (when-let* ((msg (pop (oe-sim-server-inbox server))))
-           (oe-sim-server-process server (car msg) (cdr msg))
-           t))
+           (oe-sim-server-process server (car msg) (cdr msg))))
       (3 (when-let* ((frame (pop (oe-sim-client-inbox client))))
-           (overleaf--on-message (oe-sim-client-ws client) frame)
-           t)))))
+           (overleaf--on-message (oe-sim-client-ws client) frame)))
+      (4 (oe-sim-fire-timers))
+      (5 (when (plist-get oe-sim--options :undo)
+           (with-current-buffer buffer
+             (unless buffer-read-only
+               (let ((last-command 'oe-sim))
+                 (condition-case err (undo)
+                   (user-error nil)
+                   ;; Emacs refuses to undo outside the narrowed region.
+                   (error (unless (string-match-p "outside visible portion"
+                                                  (error-message-string err))
+                            (signal (car err) (cdr err))))))
+               (undo-boundary)))))
+      (6 (when (plist-get oe-sim--options :narrow)
+           (with-current-buffer buffer
+             (if (zerop (cl-random 2 state))
+                 (widen)
+               (let ((a (1+ (cl-random (1+ (buffer-size)) state)))
+                     (b (1+ (cl-random (1+ (buffer-size)) state))))
+                 (narrow-to-region (min a b) (max a b)))))))
+      (7 (when (plist-get oe-sim--options :reconnect)
+           (if (oe-sim-client-connected client)
+               (oe-sim-disconnect server client state)
+             (oe-sim-reconnect server client))))
+      (8 (when (plist-get oe-sim--options :noise)
+           (oe-sim-noise client state)))
+      (_ (with-current-buffer buffer
+           (oe-sim-local-edit state)
+           (undo-boundary))))))
 
 (defun oe-sim-settle (server)
   "Deliver everything and flush every client until nothing is pending."
@@ -308,6 +408,11 @@
     (while busy
       (setq busy nil rounds (1+ rounds))
       (when (> rounds 200) (error "Simulation did not settle"))
+      (dolist (c (oe-sim-server-clients server))
+        (unless (oe-sim-client-connected c)
+          (oe-sim-reconnect server c)
+          (setq busy t)))
+      (when (oe-sim-fire-timers) (setq busy t))
       (dolist (c (oe-sim-server-clients server))
         (with-current-buffer (oe-sim-client-buffer c)
           (overleaf-queue-pending-edit (current-buffer))
@@ -325,8 +430,12 @@
 
 (defun oe-sim-run (seed &rest args)
   "Run one simulation with SEED and return a failure description or nil.
-ARGS: :clients, :steps, :doc (initial text), :track-changes."
+ARGS: :clients, :steps, :doc (initial text), :track-changes, and
+the extra event kinds of `oe-sim--options'.  With :strict, a conflict
+backup counts as a failure."
   (let* ((state (cl-make-random-state seed))
+         (oe-sim--options args)
+         (oe-sim--timers nil)
          (server (make-oe-sim-server
                   :doc (oe-sim-u16 (or (plist-get args :doc) "Hello 𝑠 world\n中文\n"))
                   :version 3)))
@@ -348,8 +457,11 @@ ARGS: :clients, :steps, :doc (initial text), :track-changes."
           (let ((expected (oe-sim-from-u16 (oe-sim-server-doc server))))
             (or (and (oe-sim-server-errors server)
                      (list :seed seed :errors (reverse (oe-sim-server-errors server))))
+                (and (plist-get args :strict) (oe-sim-server-conflicts server)
+                     (list :seed seed :conflicts (oe-sim-server-conflicts server)))
                 (cl-loop for c in (oe-sim-server-clients server)
-                         for text = (with-current-buffer (oe-sim-client-buffer c) (buffer-string))
+                         for text = (with-current-buffer (oe-sim-client-buffer c)
+                                      (save-restriction (widen) (buffer-string)))
                          unless (equal text expected)
                          return (list :seed seed :diverged (buffer-name (oe-sim-client-buffer c))
                                       :client text :server expected)))))
@@ -393,6 +505,30 @@ ARGS: :clients, :steps, :doc (initial text), :track-changes."
 (ert-deftest oe-sim-single-client-never-diverges ()
   ;; No concurrency at all: any failure here is a pure client bug.
   (oe-sim-check (number-sequence 1 80) :clients 1 :steps 60))
+
+(ert-deftest oe-sim-undo-converges ()
+  (oe-sim-check (number-sequence 1 60) :clients 2 :steps 50 :undo t))
+
+(ert-deftest oe-sim-narrowed-buffers-converge ()
+  (oe-sim-check (number-sequence 1 60) :clients 2 :steps 50 :narrow t))
+
+(ert-deftest oe-sim-unrelated-messages-are-harmless ()
+  (oe-sim-check (number-sequence 1 40) :clients 2 :steps 50 :noise t))
+
+(ert-deftest oe-sim-reconnect-without-concurrency-never-conflicts ()
+  ;; Alone, nothing can justify a conflict prompt after a reconnect.
+  (oe-sim-check (number-sequence 1 80) :clients 1 :steps 60 :reconnect t :strict t))
+
+(ert-deftest oe-sim-reconnects-converge ()
+  (oe-sim-check (number-sequence 1 60) :clients 2 :steps 50 :reconnect t))
+
+(ert-deftest oe-sim-edge-documents-converge ()
+  (oe-sim-check (number-sequence 1 30) :clients 2 :steps 40 :doc "")
+  (oe-sim-check (number-sequence 1 30) :clients 2 :steps 40 :doc "x"))
+
+(ert-deftest oe-sim-everything-at-once ()
+  (oe-sim-check (number-sequence 1 60) :clients 3 :steps 80
+                :undo t :narrow t :noise t :reconnect t :track-changes t))
 
 (provide 'overleaf-sim-tests)
 ;;; overleaf-sim-tests.el ends here
