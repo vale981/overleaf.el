@@ -261,6 +261,7 @@ Nothing reaches a disconnected client."
                ((symbol-function 'overleaf--send-position-update) #'ignore)
                ((symbol-function 'overleaf--update-modeline) #'ignore)
                ((symbol-function 'run-with-timer) #'ignore)
+               ((symbol-function 'run-with-idle-timer) #'ignore)
                ((symbol-function 'run-at-time)
                 (lambda (_ _ fn &rest args) (push (cons fn args) oe-sim--timers)))
                ((symbol-function 'overleaf--save-local-backup)
@@ -413,7 +414,8 @@ the client itself requests the document."
       (5 (when (plist-get oe-sim--options :undo)
            (with-current-buffer buffer
              (unless buffer-read-only
-               (let ((last-command 'oe-sim))
+               (let ((last-command 'oe-sim) (this-command 'undo))
+                 (overleaf--rebase-undo-before-command)
                  (condition-case err (undo)
                    (user-error nil)
                    ;; Emacs refuses to undo outside the narrowed region.

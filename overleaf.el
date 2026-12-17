@@ -403,6 +403,13 @@ updates missed in between instead of only its current text.")
   "Public id of the previous connection.
 Missed updates from that id are our own in-flight edits.")
 
+(defvar-local overleaf--undo-rebases nil
+  "Remote changes not yet carried into `buffer-undo-list', newest first.
+Each is (TAIL . CHANGE): CHANGE was made when the undo list was TAIL.")
+
+(defvar-local overleaf--undo-rebase-timer nil
+  "Idle timer for `overleaf--rebase-undo-history'.")
+
 (defvar-local overleaf--early-updates nil
   "Remote updates received while joining the document, newest first.")
 
@@ -595,6 +602,7 @@ The context window size is configured using `overleaf-context-size'."
 
         (add-hook 'after-change-functions #'overleaf--after-change-function nil :local)
         (add-hook 'before-change-functions #'overleaf--before-change-function nil :local)
+        (add-hook 'pre-command-hook #'overleaf--rebase-undo-before-command nil :local)
 
         (setq-local
          overleaf--flush-edit-queue-timer
@@ -835,6 +843,7 @@ with :lines, :version and :ops, or with :error; nil for other messages."
             (setq overleaf--reconnect-delay 1)
             (unless caught-up
               (setq buffer-undo-list nil
+                    overleaf--undo-rebases nil
                     overleaf--last-change-type nil
                     overleaf--deletion-buffer ""
                     overleaf--edit-queue nil
@@ -1128,11 +1137,14 @@ and queued local edits."
         (overleaf--convert-op-positions ops (overleaf--text-before-ops local text) nil)
       ops)))
 
+(defun overleaf--hash (text)
+  "Return the hash of TEXT as Overleaf's server computes it."
+  (secure-hash 'sha1 (format "blob %i\x00%s" (overleaf--utf16-length text) text)))
+
 (defun overleaf--get-hash ()
   "Get the hash of the overleaf buffer, as computed by Overleaf's server."
   (with-current-buffer overleaf--buffer
-    (let ((buff (overleaf--buffer-string)))
-      (secure-hash 'sha1 (format "blob %i\x00%s" (overleaf--utf16-length buff) buff)))))
+    (overleaf--hash (overleaf--buffer-string))))
 
 (defun overleaf--push-to-history (version &optional buffer-string)
   "Push the buffer to the version history.
@@ -1176,12 +1188,143 @@ overleaf version history."
           "5:::{\"name\":\"clientTracking.updatePosition\",\"args\":[{\"row\":%i,\"column\":%i,\"doc_id\":\"%s\"}]}"
           (1- (line-number-at-pos)) (- (point) (line-beginning-position)) overleaf-document-id))))))
 
-(defun overleaf--maybe-discard-own-undo-entry (record-undo)
-  "Discard the undo entry just pushed for the current op, unless RECORD-UNDO.
-No-op if undo recording is disabled for the buffer (`buffer-undo-list'
-is t), which would otherwise make this error."
-  (unless (or record-undo (eq buffer-undo-list t))
-    (setq buffer-undo-list (memq nil buffer-undo-list))))
+(defun overleaf--move-position (pos changes &optional stick-left)
+  "Move buffer position POS over CHANGES.
+CHANGES are (START LENGTH INSERTP), non-overlapping and highest START
+first.  With STICK-LEFT, POS stays before text inserted right at it."
+  (dolist (change changes pos)
+    (pcase-let ((`(,start ,len ,insertp) change))
+      (setq pos (cond (insertp (if (or (> pos start) (and (= pos start) (not stick-left)))
+                                   (+ pos len)
+                                 pos))
+                      ((<= pos start) pos)
+                      ((<= pos (+ start len)) start)
+                      (t (- pos len)))))))
+
+(defun overleaf--move-range (beg end changes)
+  "Move the text between BEG and END over CHANGES, highest piece first.
+Text inserted inside it splits it, so its pieces exclude that text."
+  (let ((pieces (list (cons beg end))))
+    (dolist (change changes pieces)
+      (let ((start (car change)) (len (cadr change)) (insertp (caddr change))
+            (next nil))
+        (dolist (piece pieces)
+          (let ((b (car piece)) (e (cdr piece)))
+            (if (and insertp (< b start e))
+                (progn (push (cons (+ start len) (+ e len)) next)
+                       (push (cons b start) next))
+              (let ((b (overleaf--move-position b (list change)))
+                    (e (overleaf--move-position e (list change) t)))
+                (when (< b e) (push (cons b e) next))))))
+        (setq pieces (nreverse next))))))
+
+(defun overleaf--changes-before-entry (changes entry)
+  "Express CHANGES in the buffer as it was before the undo ENTRY's change."
+  (cond
+   ;; ENTRY inserted [BEG, END); before it, that text did not exist.
+   ((and (consp entry) (integerp (car entry)) (integerp (cdr entry)))
+    (let ((beg (car entry)) (end (cdr entry)) (out nil))
+      (dolist (change changes (nreverse out))
+        (let* ((start (car change)) (len (cadr change)) (insertp (caddr change))
+               (s (cond ((<= start beg) start) ((>= start end) (- start (- end beg))) (t beg))))
+          (if insertp
+              (push (list s len t) out)
+            (let* ((e (+ start len))
+                   (e (cond ((<= e beg) e) ((>= e end) (- e (- end beg))) (t beg))))
+              (when (> e s) (push (list s (- e s) nil) out))))))))
+   ;; ENTRY deleted TEXT at POS; before it, TEXT was there.
+   ((and (consp entry) (stringp (car entry)) (integerp (cdr entry)))
+    (let ((pos (abs (cdr entry))) (n (length (car entry))) (out nil))
+      (dolist (change changes (nreverse out))
+        (let ((start (car change)) (len (cadr change)) (insertp (caddr change)))
+          (cond ((<= (+ start (if insertp 0 len)) pos) (push change out))
+                ((> start pos) (push (list (+ start n) len insertp) out))
+                ;; A deletion around POS leaves TEXT alone.
+                (t (push (list (+ pos n) (- (+ start len) pos) nil) out)
+                   (push (list start (- pos start) nil) out)))))))
+   (t changes)))
+
+(defun overleaf--rebase-undo-list (entries changes)
+  "Return undo ENTRIES moved over CHANGES made after all of them.
+See `overleaf--move-position' for CHANGES.  Each entry's positions refer
+to the buffer after its own change, so CHANGES are carried down the
+list into each older entry's buffer."
+  (let ((out nil))
+    (while (and (consp entries) changes)
+      (let ((entry (car entries)))
+        (setq entries (cdr entries))
+        (cond
+         ((integerp entry) (push (overleaf--move-position entry changes) out))
+         ((not (consp entry)) (push entry out))
+         ((and (integerp (car entry)) (integerp (cdr entry)))
+          ;; Highest piece first, so undoing one leaves the others in place.
+          (dolist (piece (overleaf--move-range (car entry) (cdr entry) changes))
+            (push piece out)))
+         ((and (stringp (car entry)) (integerp (cdr entry)))
+          (let* ((pos (cdr entry))
+                 (moved (overleaf--move-position (abs pos) changes)))
+            (push (cons (car entry) (if (< pos 0) (- moved) moved)) out)))
+         ((and (null (car entry)) (consp (cdr entry)) (consp (cddr entry))
+               (consp (cdddr entry)) (integerp (car (cdddr entry)))
+               (integerp (cdr (cdddr entry))))
+          (pcase-let ((`(nil ,prop ,val ,beg . ,end) entry))
+            (pcase-dolist (`(,b . ,e) (overleaf--move-range beg end changes))
+              (push `(nil ,prop ,val ,b . ,e) out))))
+         (t (push entry out)))
+        (setq changes (overleaf--changes-before-entry changes entry))))
+    (nconc (nreverse out) entries)))
+
+(defun overleaf--forget-remote-change (record-undo undo-before start length insertp)
+  "Restore the undo list UNDO-BEFORE after a remote change.
+The change inserted (if INSERTP) or deleted LENGTH characters at START.
+Moving the older undo entries over it waits until Emacs is idle or an
+undo command runs.  With RECORD-UNDO, keep the change's own undo entries."
+  (unless (or record-undo (eq buffer-undo-list t) (eq undo-before t))
+    (setq buffer-undo-list undo-before)
+    (push (cons undo-before (list start length insertp)) overleaf--undo-rebases)
+    (unless overleaf--undo-rebase-timer
+      (setq overleaf--undo-rebase-timer
+            (run-with-idle-timer 0.5 nil #'overleaf--rebase-undo-history (current-buffer))))))
+
+(defun overleaf--find-undo-tail (tail)
+  "Return (PREVIOUS . CELL) for TAIL in `buffer-undo-list', or nil.
+Typing may have dropped TAIL itself if it was a boundary; then its rest
+counts."
+  (let ((prev nil) (cell buffer-undo-list)
+        (fallback (and (consp tail) (null (car tail)) (cdr tail))))
+    (while (and cell (not (eq cell tail)) (not (and fallback (eq cell fallback))))
+      (setq prev cell cell (cdr cell)))
+    (and (or (eq cell tail) (and fallback (eq cell fallback)))
+         (cons prev cell))))
+
+(defun overleaf--rebase-undo-history (&optional buffer)
+  "Move the undo entries in BUFFER over the remote changes made since."
+  (when (buffer-live-p (or buffer (current-buffer)))
+    (with-current-buffer (or buffer (current-buffer))
+      (when (timerp overleaf--undo-rebase-timer)
+        (cancel-timer overleaf--undo-rebase-timer))
+      (setq overleaf--undo-rebase-timer nil)
+      (let ((pending (reverse overleaf--undo-rebases)))
+        (setq overleaf--undo-rebases nil)
+        (while (and pending (listp buffer-undo-list))
+          (pcase-let* ((`(,tail . ,change) (pop pending))
+                       (found (overleaf--find-undo-tail tail)))
+            (when found
+              (let ((rebased (overleaf--rebase-undo-list (cdr found) (list change))))
+                (if (car found)
+                    (setcdr (car found) rebased)
+                  (setq buffer-undo-list rebased))
+                ;; Later changes made on this same list now sit on top of
+                ;; its rebased copy.
+                (dolist (later pending)
+                  (when (eq (car later) tail)
+                    (setcar later rebased)))))))))))
+
+(defun overleaf--rebase-undo-before-command ()
+  "Bring the undo history up to date before an undo command runs."
+  (when (and overleaf--undo-rebases (symbolp this-command)
+             (string-match-p "undo" (symbol-name this-command)))
+    (overleaf--rebase-undo-history)))
 
 (defun overleaf--apply-changes-internal (edits &optional record-undo)
   "Parse the edit list EDITS and apply them to the buffer.
@@ -1208,7 +1351,8 @@ corrupt the buffer rather than surface the problem."
     (save-restriction
       (widen)
       (dolist (op edits)
-        (let ((pos (1+ (plist-get op :p))))
+        (let ((pos (1+ (plist-get op :p)))
+              (undo-before buffer-undo-list))
           (unless (<= 1 pos (1+ (buffer-size)))
             (error "Overleaf: edit position %d out of range (buffer size %d)"
                    (plist-get op :p) (buffer-size)))
@@ -1216,7 +1360,7 @@ corrupt the buffer rather than surface the problem."
           (if-let* ((insert (plist-get op :i)))
               (progn
                 (insert insert)
-                (overleaf--maybe-discard-own-undo-entry record-undo)
+                (overleaf--forget-remote-change record-undo undo-before pos (length insert) t)
                 (push `(:p ,(1- pos) :i ,insert) new-edits))
 
             (if-let* ((delete (plist-get op :d)))
@@ -1225,7 +1369,7 @@ corrupt the buffer rather than surface the problem."
                            (string= (buffer-substring-no-properties pos (+ pos len)) delete))
                       (progn
                         (delete-region pos (+ pos len))
-                        (overleaf--maybe-discard-own-undo-entry record-undo)
+                        (overleaf--forget-remote-change record-undo undo-before pos len nil)
                         (push `(:p ,(1- pos) :d ,delete) new-edits))
                     (overleaf--debug "Fuzzy deletion fallback for '%s' at %d" delete pos)
                     (save-match-data
@@ -1233,17 +1377,18 @@ corrupt the buffer rather than surface the problem."
                           (progn
                             (let ((delete-loc (1- (- (point) (length delete)))))
                               (replace-match "")
-                              (overleaf--maybe-discard-own-undo-entry record-undo)
+                              (overleaf--forget-remote-change
+                               record-undo undo-before (1+ delete-loc) (length delete) nil)
                               (push `(:p ,delete-loc :d ,delete) new-edits)))
                         (error "Overleaf: could not locate text to delete: %S" delete))))))))))
     (nreverse new-edits)))
 
-(defun overleaf--verify-buffer (hash)
-  "Verify that the current buffer has the hash HASH.
+(defun overleaf--verify-buffer (hash &optional text)
+  "Verify that TEXT, by default the buffer's, has the hash HASH.
 Re-connect if this is not the case."
   (overleaf--debug "Verify")
   (when (and hash
-             (not (string= (overleaf--get-hash) hash)))
+             (not (string= (overleaf--hash (or text (overleaf--buffer-string))) hash)))
     (overleaf--debug "%s" (overleaf--buffer-string))
     (overleaf--warn "Hash mismatch... reconnecting")
     (setq-local buffer-read-only t)
@@ -1326,31 +1471,6 @@ common base, including split deletions, without mutating either input."
                   (- p (min (length d) (max 0 (- p q))))))))
     (1+ p)))
 
-(defun overleaf--invert-point (pos edits)
-  "Map the 1-indexed buffer position POS backward through EDITS.
-EDITS is a sequence of ops in forward-application order (same convention
-as `overleaf--transform-edits'); this returns the position POS would have
-had before EDITS were applied, i.e. the inverse of `overleaf--transform-point'.
-A position that falls inside text that an op inserted (and would
-therefore no longer exist before that op) is clamped to that op's
-start, mirroring the clamping `overleaf--transform-edits' already does
-for deletions."
-  (let ((p (1- pos)))
-    (dolist (op (reverse edits))
-      (let ((hp (plist-get op :p))
-            (hi (plist-get op :i))
-            (hd (plist-get op :d)))
-        (setq p
-              (cond
-               (hi (let ((len (length hi)))
-                     (cond ((< p hp) p)
-                           ((< p (+ hp len)) hp)
-                           (t (- p len)))))
-               (hd (let ((len (length hd)))
-                     (if (<= p hp) p (+ p len))))
-               (t p)))))
-    (1+ p)))
-
 (defun overleaf--apply-changes (edits version last-version hash &optional remote-p)
   "Apply change EDITS  from version LAST-VERSION to VERSION to have the hash HASH.
 
@@ -1399,34 +1519,28 @@ REMOTE-P distinguishes a remote empty operation from our own acknowledgment."
             ;; built on top of a partially-applied, inconsistent state.
             (condition-case err
                 (let ((saved-point original-point))
-                  (when overleaf--edit-queue
-                    (overleaf--debug "-------------> RESET")
-                    ;; Undo the (not-yet-rewound) local queue's effect on
-                    ;; the point before rewinding the buffer to match.
-                    (setq saved-point (overleaf--invert-point saved-point overleaf--edit-queue))
-                    ;; The queue's own undo entries reference positions in
-                    ;; the buffer we're about to rewind out from under
-                    ;; them, so they'd silently corrupt the buffer if
-                    ;; later undone -- discard them; the replay below
-                    ;; (with undo recording on) puts back a fresh,
-                    ;; position-accurate entry instead.
-                    (setq buffer-undo-list nil)
-                    (overleaf--reset-buffer-to overleaf--buffer-before-edit-queue))
-
-                  ;; Overleaf transforms incoming client ops on the left.
-                  ;; Pending local edits therefore win insertion ties.
-                  ;; Transform both sides against the same base, once per
-                  ;; in-flight update; using
-                  ;; the already-transformed remote edit a second time moves
-                  ;; pending local edits twice.
+                  ;; Overleaf transforms incoming client ops on the left,
+                  ;; so pending local edits win insertion ties.  Rebase the
+                  ;; remote edits over each in-flight update and then over
+                  ;; the queue, all of which are already in the buffer, and
+                  ;; rebase those local edits over the remote ones in turn.
                   (dolist (update overleaf--edits-in-flight)
                     (pcase-let ((`(,local ,remote)
                                  (overleaf--transform-pair
                                   (overleaf--update-edits update) edits)))
                       (setq edits remote)
                       (setf (overleaf--update-edits update) local)))
+                  (when overleaf--edit-queue
+                    (pcase-let ((`(,local ,remote)
+                                 (overleaf--transform-pair overleaf--edit-queue edits)))
+                      (setq edits remote
+                            overleaf--edit-queue local)))
 
-                  (let ((applied (overleaf--apply-changes-internal edits)))
+                  (let ((applied (overleaf--apply-changes-internal edits))
+                        (base (if overleaf--edit-queue
+                                  (overleaf--text-before-ops overleaf--edit-queue
+                                                             (overleaf--buffer-string))
+                                (overleaf--buffer-string))))
                     (setq saved-point (overleaf--transform-point saved-point applied))
                     (overleaf--set-version version)
                     (setq-local overleaf--server-version (1+ version))
@@ -1437,36 +1551,18 @@ REMOTE-P distinguishes a remote empty operation from our own acknowledgment."
                     (when (and hash (not overleaf--edits-in-flight)
                                (integerp last-version)
                                (= last-version (1- version)))
-                      (overleaf--verify-buffer hash))
-                    (overleaf--push-to-history version)
+                      (overleaf--verify-buffer hash base))
+                    (overleaf--push-to-history version base)
                     (overleaf--push-to-recent-updates
                      (make-overleaf--update
                       :edits edits
                       :from-version (1- version) ;; we updated it so that there's no jump
                       :to-version version
                       :buffer ""))
-
-                    (when overleaf--edits-in-flight
-                      ;; Unlike `overleaf--edit-queue' below, in-flight edits were
-                      ;; never undone from the buffer (only queued-but-unsent edits
-                      ;; are rewound above) -- their text is already sitting in the
-                      ;; buffer from when the user typed it, and EDITS was already
-                      ;; transformed against it before being applied above.  So this
-                      ;; only needs to update the buffer snapshot.  Positions
-                      ;; were transformed above; replaying the text here would
-                      ;; insert it a second time.
-                      (overleaf--debug "updating in-flight buffer snapshots")
-                      (dolist (update overleaf--edits-in-flight)
-                        (setf (overleaf--update-buffer update) (buffer-string))))
-
+                    (dolist (update overleaf--edits-in-flight)
+                      (setf (overleaf--update-buffer update) base))
                     (if overleaf--edit-queue
-                        (progn
-                          (when edits
-                            (setq overleaf--edit-queue (overleaf--transform-edits overleaf--edit-queue edits)))
-                          (setq overleaf--buffer-before-edit-queue (buffer-string))
-                          (let ((replayed (overleaf--apply-changes-internal overleaf--edit-queue :record-undo)))
-                            (setq overleaf--edit-queue replayed)
-                            (setq saved-point (overleaf--transform-point saved-point replayed))))
+                        (setq overleaf--buffer-before-edit-queue base)
                       (overleaf--reset-edit-queue)))
 
                   (goto-char saved-point))

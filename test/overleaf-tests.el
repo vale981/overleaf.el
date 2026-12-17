@@ -488,6 +488,12 @@
         (should-not reconnected)
         (should (equal (buffer-string) "RabcL"))))))
 
+(defun oe-join-doc-lines (text)
+  "TEXT as the JSON array of UTF-8 byte strings that joinDoc sends."
+  (json-encode (vconcat (mapcar (lambda (line)
+                                  (decode-coding-string (encode-coding-string line 'utf-8) 'latin-1))
+                                (split-string text "\n")))))
+
 (defmacro oe-joined (text version &rest body)
   "Run BODY in a buffer that joined TEXT at server VERSION."
   (declare (indent 2))
@@ -499,7 +505,7 @@
        (overleaf--capture-reconnect-state)
        (setq-local overleaf--doc-version -2)
        (overleaf--handle-initial-load
-        nil (format "6:::1+[null,%s,%d,[],{}]" (json-encode (vector ,text)) ,version))
+        nil (format "6:::1+[null,%s,%d,[],{}]" (oe-join-doc-lines ,text) ,version))
        (oe-hooks)
        ,@body)))
 
@@ -580,6 +586,111 @@
     (should overleaf--reconnect-timer)
     (should-not overleaf--websocket)
     (should (equal overleaf--edit-queue '((:p 3 :i "L"))))))
+
+(defun oe-undo-after-remote (remote)
+  "Type XYZ after \"abc\", receive REMOTE, undo; return (BEFORE AFTER)."
+  (oe-joined "abc" 5
+    (cl-letf (((symbol-function 'overleaf--connected-p) (lambda () t))
+              ((symbol-function 'websocket-send-text) #'ignore)
+              ((symbol-function 'run-with-idle-timer) #'ignore))
+      (buffer-enable-undo)
+      (setq buffer-undo-list nil)
+      (goto-char (point-max))
+      (undo-boundary)
+      (insert "XYZ")
+      (undo-boundary)
+      (overleaf--flush-edit-queue (current-buffer))
+      (overleaf--apply-changes nil 5 nil nil)
+      (oe-remote-update remote 6)
+      (let ((before (buffer-string)))
+        ;; As `overleaf--rebase-undo-before-command' does for `undo'.
+        (overleaf--rebase-undo-history)
+        (let ((last-command nil)) (undo))
+        (list before (buffer-string))))))
+
+(ert-deftest oe-undo-after-remote-edits-removes-own-text ()
+  (should (equal (oe-undo-after-remote [(:p 0 :i "RR")]) '("RRabcXYZ" "RRabc")))
+  (should (equal (oe-undo-after-remote [(:p 6 :i "RR")]) '("abcXYZRR" "abcRR")))
+  (should (equal (oe-undo-after-remote [(:p 0 :d "ab")]) '("cXYZ" "c")))
+  ;; A collaborator typing inside our text keeps theirs.
+  (should (equal (oe-undo-after-remote [(:p 4 :i "RR")]) '("abcXRRYZ" "abcRR"))))
+
+(ert-deftest oe-undo-history-survives-remote-edit-while-queued ()
+  (oe-joined "abc" 5
+    (cl-letf (((symbol-function 'run-with-idle-timer) #'ignore))
+      (buffer-enable-undo)
+      (setq buffer-undo-list nil)
+      (goto-char (point-max))
+      (undo-boundary) (insert "1") (undo-boundary) (insert "2") (undo-boundary)
+      ;; "12" is still queued, unsent, when the remote edit arrives.
+      (oe-remote-update [(:p 0 :i "R")] 5)
+      (should (equal (buffer-string) "Rabc12"))
+      (overleaf--rebase-undo-history)
+      (let ((last-command nil)) (undo))
+      (should (equal (buffer-string) "Rabc1"))
+      (let ((last-command 'undo)) (undo))
+      (should (equal (buffer-string) "Rabc")))))
+
+(defun oe-server-text ()
+  "The text the server has: the buffer without our unacknowledged edits."
+  (overleaf-queue-pending-edit (current-buffer))
+  (overleaf--text-before-ops
+   (append (cl-mapcan (lambda (u) (copy-sequence (overleaf--update-edits u)))
+                      overleaf--edits-in-flight)
+           overleaf--edit-queue)
+   (overleaf--buffer-string)))
+
+(ert-deftest oe-undo-randomized-keeps-remote-text ()
+  ;; Undoing all of our own edits must remove exactly them: no "L" we
+  ;; typed survives, every remote "R" does, and the original letters are
+  ;; there except those deleted remotely.
+  (let ((state (cl-make-random-state 99)) (letters "abcdefghijklmnopqrstuvwxyz"))
+    (dotimes (_ 300)
+      (oe-joined letters 5
+        (cl-letf (((symbol-function 'overleaf--connected-p) (lambda () t))
+                  ((symbol-function 'websocket-send-text) #'ignore)
+                  ((symbol-function 'run-with-idle-timer) #'ignore)
+                  ((symbol-function 'run-at-time) #'ignore))
+          (buffer-enable-undo)
+          (setq buffer-undo-list nil)
+          (let ((v 5) (removed nil) (inserted 0))
+            (dotimes (_ 14)
+              (pcase (cl-random 5 state)
+                (0 (goto-char (1+ (cl-random (1+ (buffer-size)) state)))
+                   (insert (if (zerop (cl-random 2 state)) "L" "LL"))
+                   (undo-boundary))
+                (1 (unless (zerop (buffer-size))
+                     (goto-char (1+ (cl-random (buffer-size) state)))
+                     (delete-char 1)
+                     (undo-boundary)))
+                (2 (overleaf--flush-edit-queue (current-buffer))
+                   (when overleaf--edits-in-flight
+                     (overleaf--apply-changes nil v nil nil)
+                     (cl-incf v)))
+                (3 (let ((server (oe-server-text)))
+                     (oe-remote-update `[(:p ,(cl-random (1+ (length server)) state) :i "R")] v)
+                     (cl-incf v) (cl-incf inserted)))
+                (4 (let* ((server (oe-server-text))
+                          (mine (buffer-string))
+                          (candidates (cl-loop for i below (length server)
+                                               for c = (aref server i)
+                                               when (and (<= ?a c ?z) (seq-contains-p mine c))
+                                               collect i)))
+                     (when candidates
+                       (let ((i (nth (cl-random (length candidates) state) candidates)))
+                         (push (aref server i) removed)
+                         (oe-remote-update `[(:p ,i :d ,(string (aref server i)))] v)
+                         (cl-incf v)))))))
+            (overleaf--rebase-undo-history)
+            (let ((last-command nil))
+              (condition-case nil
+                  (while t (undo) (setq last-command 'undo))
+                (user-error nil)))
+            (let ((text (buffer-string)))
+              (should-not (seq-contains-p text ?L))
+              (should (= (cl-count ?R text) inserted))
+              (should (equal (remove ?R text)
+                             (cl-remove-if (lambda (c) (memq c removed)) letters))))))))))
 
 (provide 'overleaf-tests)
 ;;; overleaf-tests.el ends here
