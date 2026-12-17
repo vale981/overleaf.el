@@ -329,3 +329,8 @@ Feel free to open an issue providing this log.
 ## To-do
 - [ ] work out edge case: receiving changes while still decoding doc
 - [ ] store project and document names in buffer-locals
+
+## Acknowledgements
+Much of the work in version 1.1.8, including the synchronization fixes, the
+test suite with its simulated Overleaf server, and the workspace support, was
+developed with [Claude](https://claude.ai), an AI model by Anthropic.
