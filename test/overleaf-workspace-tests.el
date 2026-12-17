@@ -299,5 +299,27 @@ interrupted resolve used to.  Return (FILE CONFLICTS BASE LEFTOVERS)."
   (should (equal (ow-resolve-taking-server-side "a\nLOCAL\nc\n" "a\nREMOTE\nc\n" "a\nb\nc\n" t)
                  '("a\nREMOTE\nc\n" nil "a\nREMOTE\nc\n" nil))))
 
+(ert-deftest ow-status-buffer-menu-and-diff ()
+  (ow-with-workspace ow-tree '(("d-main" . "a\nb\n") ("d-sec" . "s\n") ("x-plot" . "img"))
+    (ow-pull)
+    (ow-set-file "main.tex" "a\nB\n")
+    (overleaf-workspace-status default-directory)
+    (with-current-buffer (format "*overleaf: %s*"
+                                 (file-name-nondirectory (directory-file-name default-directory)))
+      (goto-char (point-min))
+      (while (not (equal (tabulated-list-get-id) "main.tex")) (forward-line))
+      (unwind-protect
+          (progn
+            (overleaf-workspace-status-dispatch)
+            (let ((menu (with-current-buffer " *transient*"
+                          (buffer-substring-no-properties (point-min) (point-max)))))
+              (should (string-match-p "main.tex: changed locally" menu))
+              (should (string-match-p "d Diff with the server version" menu))))
+        (transient-quit-all))
+      (overleaf-workspace-diff "main.tex")
+      (should (string-match-p "^\\+B$" (with-current-buffer "*Diff*" (buffer-string))))
+      (should-error (overleaf-workspace-status-upload))
+      (kill-buffer))))
+
 (provide 'overleaf-workspace-tests)
 ;;; overleaf-workspace-tests.el ends here

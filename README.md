@@ -254,9 +254,10 @@ binary files, in a local directory:
 `overleaf-workspace-status` lists every file of the workspace with its state:
 live, synced, changed locally, to resolve, missing locally, or not uploaded
 (build artifacts like `.aux` and `.log` files are left out; see
-`overleaf-workspace-ignored-files`). In that buffer, `RET` visits a file, `F`
-pulls, `U` uploads the file at point, `R` resolves it, `g` refreshes and `?`
-opens the menu. The mode line of workspace documents shows `↻` while pulling
+`overleaf-workspace-ignored-files`). In that buffer, `RET` visits a file, `d`
+shows how it differs from the server's version, `U` uploads it, `r` resolves
+it, `F` pulls, `g` refreshes, `?` or `h` opens a menu of these commands for
+the file at point, and `m` the menu with all Overleaf commands. The mode line of workspace documents shows `↻` while pulling
 and `!N` when N files need resolving.
 
 Syncing is conservative: only files present in the project are synced,

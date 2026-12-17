@@ -690,14 +690,19 @@ STATE is one of live, synced, modified, conflict, missing and local."
     (missing . ("missing locally" warning)) (local . ("not uploaded" font-lock-comment-face)))
   "How the status buffer shows each file state.")
 
+(defvar-local overleaf-workspace--states nil
+  "The (PATH . STATE) list shown in a status buffer.")
+
 (defun overleaf-workspace--status-refresh ()
   "Recompute the entries of the status buffer."
+  (setq overleaf-workspace--states
+        (sort (overleaf-workspace--file-states default-directory)
+              (lambda (a b) (string< (car a) (car b)))))
   (setq tabulated-list-entries
         (mapcar (lambda (state)
                   (pcase-let ((`(,text ,face) (alist-get (cdr state) overleaf-workspace--state-descriptions)))
                     (list (car state) (vector (propertize text 'face face) (car state)))))
-                (sort (overleaf-workspace--file-states default-directory)
-                      (lambda (a b) (string< (car a) (car b))))))
+                overleaf-workspace--states))
   (setq header-line-format
         (concat " " (overleaf-workspace-status-line default-directory))))
 
@@ -710,6 +715,69 @@ STATE is one of live, synced, modified, conflict, missing and local."
   (interactive)
   (find-file (expand-file-name (or (overleaf-workspace--path-at-point) (user-error "No file here")))))
 
+(defun overleaf-workspace--state-at-point ()
+  "The state of the file on the current line of the status buffer."
+  (alist-get (overleaf-workspace--path-at-point) overleaf-workspace--states nil nil #'equal))
+
+;;;###autoload
+(defun overleaf-workspace-diff (&optional path)
+  "Show how the local PATH differs from the server's version.
+That is the waiting server version for a conflict, and the last synced
+one otherwise."
+  (interactive (list (overleaf-workspace--path-at-point)))
+  (let* ((root (or (overleaf-workspace-root) (user-error "Not in an Overleaf workspace")))
+         (path (or path (and buffer-file-name (file-relative-name buffer-file-name root))
+                   (user-error "No file here")))
+         (entity (assoc path (plist-get (overleaf-workspace--read root) :entities)))
+         (remote (overleaf-workspace--remote-file root path))
+         (server (cond ((not (eq (plist-get (cdr entity) :type) 'doc))
+                        (user-error "%s is not a document of the project" path))
+                       ((file-exists-p remote) remote)
+                       (t (overleaf-workspace--base-file root path))))
+         (old (overleaf-workspace--text-buffer
+               (format "*overleaf server: %s*" path)
+               (or (overleaf-workspace--read-file server nil) ""))))
+    (unwind-protect
+        (diff old (expand-file-name path root) nil 'no-async)
+      (kill-buffer old))))
+
+(defun overleaf-workspace-status-upload ()
+  "Upload the file on the current line."
+  (interactive)
+  (unless (eq (overleaf-workspace--state-at-point) 'local)
+    (user-error "Only files not yet in the project can be uploaded"))
+  (overleaf-workspace-upload (expand-file-name (overleaf-workspace--path-at-point))))
+
+(defun overleaf-workspace--status-dispatch-description ()
+  "Describe the file at point for `overleaf-workspace-status-dispatch'."
+  (concat (propertize "Overleaf workspace" 'face 'transient-heading)
+          (propertize
+           (if-let* ((path (overleaf-workspace--path-at-point)))
+               (format "  %s: %s" path
+                       (car (alist-get (overleaf-workspace--state-at-point)
+                                       overleaf-workspace--state-descriptions)))
+             (concat "  " (overleaf-workspace-status-line default-directory)))
+           'face 'transient-inactive-value)))
+
+(transient-define-prefix overleaf-workspace-status-dispatch ()
+  "Show the commands of the workspace status buffer."
+  [:description overleaf-workspace--status-dispatch-description
+   ["File at point"
+    ("v" "Visit" overleaf-workspace-status-visit :inapt-if-not overleaf-workspace--path-at-point)
+    ("d" "Diff with the server version" overleaf-workspace-diff
+     :inapt-if-not (lambda () (memq (overleaf-workspace--state-at-point) '(modified conflict))))
+    ("U" "Upload" overleaf-workspace-status-upload
+     :inapt-if-not (lambda () (eq (overleaf-workspace--state-at-point) 'local)))
+    ("r" "Resolve" overleaf-workspace-resolve
+     :inapt-if-not (lambda () (eq (overleaf-workspace--state-at-point) 'conflict)))]
+   ["Workspace"
+    ("F" "Pull" overleaf-workspace-status-pull)
+    ("g" "Refresh" revert-buffer)
+    ("W" overleaf-workspace-mode
+     :description (lambda () (format "Workspace mode (%s)"
+                                     (if (bound-and-true-p overleaf-workspace-mode) "on" "off"))))
+    ("m" "All Overleaf commands" overleaf-dispatch)]])
+
 (defun overleaf-workspace-status-pull ()
   "Pull the workspace of this status buffer."
   (interactive)
@@ -718,10 +786,15 @@ STATE is one of live, synced, modified, conflict, missing and local."
 (defvar-keymap overleaf-workspace-status-mode-map
   :parent tabulated-list-mode-map
   "RET" #'overleaf-workspace-status-visit
+  "v" #'overleaf-workspace-status-visit
+  "d" #'overleaf-workspace-diff
   "F" #'overleaf-workspace-status-pull
-  "U" #'overleaf-workspace-upload
+  "U" #'overleaf-workspace-status-upload
+  "r" #'overleaf-workspace-resolve
   "R" #'overleaf-workspace-resolve
-  "?" #'overleaf-dispatch)
+  "?" #'overleaf-workspace-status-dispatch
+  "h" #'overleaf-workspace-status-dispatch
+  "m" #'overleaf-dispatch)
 
 (define-derived-mode overleaf-workspace-status-mode tabulated-list-mode "Overleaf Workspace"
   "List the files of an Overleaf workspace and their state.
