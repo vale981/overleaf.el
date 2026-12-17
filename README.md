@@ -28,6 +28,19 @@ emacs -Q --batch --eval '(progn (require (quote package)) (package-initialize))'
 
 These tests do not authenticate or modify any Overleaf projects.
 
+`test/overleaf-live-tests.el` runs real clients against an Overleaf instance
+and is skipped unless `OVERLEAF_TEST_URL`, `OVERLEAF_TEST_COOKIES` (the Cookie
+header of a logged-in session), `OVERLEAF_TEST_PROJECT` and `OVERLEAF_TEST_DOC`
+are set.  It edits that document and restores its text afterwards, so point it
+at a scratch project:
+
+```sh
+OVERLEAF_TEST_URL=https://overleaf.example.org OVERLEAF_TEST_COOKIES='overleaf.sid=...' \
+OVERLEAF_TEST_PROJECT=... OVERLEAF_TEST_DOC=... \
+emacs -Q --batch --eval '(progn (require (quote package)) (package-initialize))' \
+  -L . -l test/overleaf-live-tests.el -f ert-run-tests-batch-and-exit
+```
+
 ## Demo
 ![demo](assets/demo.gif)
 
