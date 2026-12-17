@@ -80,36 +80,64 @@
       (with-current-buffer buffer (overleaf-disconnect))
       (kill-buffer buffer))))
 
+(defconst oe-live-snapshot-file
+  (expand-file-name "../scratch/overleaf-test-original.txt"
+                    (file-name-directory (or load-file-name buffer-file-name)))
+  "The test document's text before the first test touched it.
+Kept until a session ends cleanly, so an interrupted run is undone by
+the next one.")
+
+(defun oe-live-restore (buffer text)
+  "Make BUFFER's document TEXT again and wait until the server has it."
+  (with-current-buffer buffer
+    (let ((inhibit-read-only t))
+      (with-temp-buffer
+        (insert text)
+        (overleaf--sync-surgically (current-buffer) buffer))))
+  (oe-live-settle (list buffer)))
+
 (defmacro oe-live-session (names &rest body)
   "Run BODY with a client buffer connected for each symbol in NAMES.
-Fail on warnings or conflict backups, and restore the document after."
+Fail on warnings, conflicts or prompts, and restore the document after."
   (declare (indent 1))
   `(progn
      (skip-unless (oe-live-configured-p))
      (let ((oe-live--problems nil) (inhibit-message t) ,@(mapcar #'list names))
        (cl-letf (((symbol-function 'overleaf--get-cookies)
                   (lambda () (oe-live-env "OVERLEAF_TEST_COOKIES")))
-                 ((symbol-function 'overleaf--warn)
-                  (lambda (&rest args) (push (apply #'format args) oe-live--problems)))
+                 ;; `overleaf--warn' is a macro around this.
+                 ((symbol-function 'display-warning)
+                  (lambda (_type message &rest _) (push message oe-live--problems)))
                  ((symbol-function 'overleaf--save-local-backup)
-                  (lambda (_) (push 'conflict oe-live--problems) "backup")))
+                  (lambda (_) (push 'conflict oe-live--problems) "backup"))
+                 ;; Batch Emacs would wait for an answer on stdin forever.
+                 ((symbol-function 'y-or-n-p)
+                  (lambda (prompt) (push (list 'prompt prompt) oe-live--problems) nil))
+                 ((symbol-function 'yes-or-no-p)
+                  (lambda (prompt) (push (list 'prompt prompt) oe-live--problems) nil)))
          (let (original)
            (unwind-protect
-               (progn
+               (with-timeout (600 (ert-fail (list 'deadline oe-live--problems)))
                  ,@(cl-loop for n in names
                             collect `(setq ,n (oe-live-connect ,(format " *oe-live-%s*" n))))
-                 (setq original (oe-live-text ,(car names)))
+                 (if (file-exists-p oe-live-snapshot-file)
+                     (progn
+                       (setq original (with-temp-buffer
+                                        (insert-file-contents oe-live-snapshot-file)
+                                        (buffer-string)))
+                       (oe-live-restore ,(car names) original)
+                       (oe-live-settle (list ,@names)))
+                   (setq original (oe-live-text ,(car names)))
+                   (make-directory (file-name-directory oe-live-snapshot-file) t)
+                   (with-temp-file oe-live-snapshot-file (insert original)))
                  ,@body
                  (oe-live-settle (list ,@names))
                  (should (equal (oe-live-server-text) (oe-live-text ,(car names))))
                  (should-not oe-live--problems))
-             (when (and original (buffer-live-p ,(car names)))
-               (with-current-buffer ,(car names)
-                 (let ((inhibit-read-only t))
-                   (with-temp-buffer
-                     (insert original)
-                     (overleaf--sync-surgically (current-buffer) ,(car names)))))
-               (ignore-errors (oe-live-settle (list ,(car names)))))
+             (when (and original (buffer-live-p ,(car names))
+                        (ignore-errors (oe-live-restore ,(car names) original) t)
+                        (equal (oe-live-server-text) original))
+               (delete-file oe-live-snapshot-file))
              (dolist (b (list ,@names))
                (when (buffer-live-p b)
                  (with-current-buffer b (overleaf-disconnect))
@@ -165,6 +193,30 @@ Fail on warnings or conflict backups, and restore the document after."
     (oe-live-settle (list a))
     (should (string-suffix-p "before the drop and queued while dropping, plus typed offline"
                              (oe-live-text a)))))
+
+(ert-deftest oe-live-stress-simultaneous-edits ()
+  ;; Four clients edit in bursts with barely any time for messages to
+  ;; arrive in between; now and then one of them loses its connection.
+  (oe-live-session (a b c d)
+    (let ((state (cl-make-random-state 777))
+          (clients (list a b c d))
+          (steps (string-to-number (or (oe-live-env "OVERLEAF_TEST_STRESS_STEPS") "300"))))
+      (dotimes (_ steps)
+        (let ((buffer (nth (cl-random 4 state) clients)))
+          (with-current-buffer buffer
+            (unless buffer-read-only
+              (dotimes (_ (1+ (cl-random 3 state)))
+                (oe-sim-local-edit state)
+                (undo-boundary))))
+          ;; Overleaf rate-limits joining a project, so drops stay rare.
+          (pcase (cl-random 80 state)
+            (0 (with-current-buffer buffer
+                 (when (overleaf--connected-p)
+                   (websocket-close overleaf--websocket))))
+            ((pred (> 48)) (when (oe-live-ready-p buffer)
+                             (overleaf--flush-edit-queue buffer))))
+          (accept-process-output nil (if (zerop (cl-random 4 state)) 0.02 0))))
+      (oe-live-wait (lambda () (cl-every #'oe-live-ready-p clients)) 180 'reconnect-all))))
 
 (provide 'overleaf-live-tests)
 ;;; overleaf-live-tests.el ends here
