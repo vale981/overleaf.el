@@ -403,6 +403,12 @@ updates missed in between instead of only its current text.")
   "Public id of the previous connection.
 Missed updates from that id are our own in-flight edits.")
 
+(defvar-local overleaf-workspace-root nil
+  "The workspace directory this buffer's file belongs to, or nil.
+Workspace buffers keep their Overleaf ids in the workspace instead of
+file-local variables, and their merge ancestor in ROOT/.overleaf/base/.
+See overleaf-workspace.el.")
+
 (defvar-local overleaf--undo-rebases nil
   "Remote changes not yet carried into `buffer-undo-list', newest first.
 Each is (TAIL . CHANGE): CHANGE was made when the undo list was TAIL.")
@@ -855,6 +861,35 @@ Line hunks from diff are narrowed to the characters that changed."
     (cond ((equal from to) (list))
           ((and hunks (overleaf--replay-reproduces-p from ops to)) ops))))
 
+(defun overleaf--merge3 (local ancestor remote)
+  "Merge LOCAL and REMOTE, both derived from ANCESTOR, with diff3.
+Return the merged text, or nil if the changes overlap or diff3 fails."
+  (let ((files (mapcar (lambda (text)
+                         (let ((file (make-temp-file "overleaf-merge"))
+                               (coding-system-for-write 'utf-8-unix))
+                           (write-region text nil file nil 'silent)
+                           file))
+                       (list local ancestor remote))))
+    (unwind-protect
+        (with-temp-buffer
+          (let ((coding-system-for-read 'utf-8-unix))
+            (and (eql 0 (ignore-errors (apply #'call-process "diff3" nil t nil "-m" files)))
+                 (buffer-string))))
+      (mapc #'delete-file files))))
+
+(defun overleaf--ancestor-merge (local-text server-text)
+  "Return LOCAL-TEXT merged into SERVER-TEXT using the saved ancestor, or nil.
+Local text still equal to the ancestor just takes SERVER-TEXT."
+  (when-let* ((file (overleaf--ancestor-file))
+              ((file-exists-p file))
+              (ancestor (with-temp-buffer
+                          (let ((coding-system-for-read 'utf-8-unix))
+                            (insert-file-contents file))
+                          (buffer-string))))
+    (if (equal local-text ancestor)
+        server-text
+      (overleaf--merge3 local-text ancestor server-text))))
+
 (defun overleaf--ops-size (ops)
   "Return how many characters OPS insert and delete."
   (apply #'+ (mapcar (lambda (op) (length (or (plist-get op :i) (plist-get op :d) ""))) ops)))
@@ -950,7 +985,13 @@ with :lines, :version and :ops, or with :error; nil for other messages."
                                       (not buffer-file-name)
                                       (not overleaf--reconnect-base-text)
                                       (not overleaf--reconnect-pending-ops)))
-                 (needs-merge (not (or caught-up fresh-download auto-replay
+                 ;; A first open of a visited file: merge with the version
+                 ;; last synced, and only prompt when the changes overlap.
+                 (merged (and (not (or caught-up auto-replay fresh-download
+                                       (string= local-text server-text)
+                                       overleaf--reconnect-base-text))
+                              (overleaf--ancestor-merge local-text server-text)))
+                 (needs-merge (not (or caught-up fresh-download auto-replay merged
                                        (string= local-text server-text)))))
             (when needs-merge
               ;; Back up unconditionally before the destructive reset below:
@@ -979,6 +1020,14 @@ with :lines, :version and :ops, or with :error; nil for other messages."
                     overleaf--recent-updates nil)
               (overleaf--reset-buffer-to server-text))
             (setq-local overleaf--buffer-before-edit-queue server-text)
+            (when (and merged (not (equal merged server-text)))
+              ;; Send the merged local changes as ordinary edits.
+              (let ((overleaf--is-overleaf-change nil)
+                    (overleaf--receiving nil)
+                    (target (current-buffer)))
+                (with-temp-buffer
+                  (insert merged)
+                  (overleaf--sync-surgically (current-buffer) target))))
             (cond
              (auto-replay
               (setq-local overleaf--edit-queue (overleaf--apply-changes-internal auto-replay :record-undo))
@@ -1777,7 +1826,7 @@ PADDING (2 characters by default)."
 
 (defun overleaf--write-buffer-variables ()
   "Write the current buffer-local variables to the buffer."
-  (when (overleaf--connected-p)
+  (when (and (overleaf--connected-p) (not overleaf-workspace-root))
     (let ((overleaf--is-overleaf-change nil)
           (track-changes overleaf-track-changes))
       (save-excursion
@@ -2621,12 +2670,17 @@ Optionally prompt for the overleaf server URL."
    (list
     (read-string "Overleaf URL: " (overleaf--url))))
 
-  (require 'mm-url)
-  (declare-function mm-url-decode-entities-string "mm-url")
   (overleaf-disconnect)
   (setq-local overleaf-url url)
-  (setq-local overleaf-project-id nil)
+  (setq-local overleaf-project-id (overleaf--read-project))
   (setq-local overleaf-document-id nil)
+  (overleaf-connect))
+
+(declare-function mm-url-decode-entities-string "mm-url")
+
+(defun overleaf--read-project ()
+  "Read one of the user's projects on `overleaf-url' and return its id."
+  (require 'mm-url)
   (let* ((cookies (overleaf--get-cookies))
          (project-page (plz 'get (format "%s/project" (overleaf--url))
                          :headers `(("Cookie" . ,cookies)
@@ -2645,10 +2699,7 @@ Optionally prompt for the overleaf server URL."
                                   ,(plist-get (plist-get project :owner) :email))
                                  :data ,(plist-get project :id)))
                              projects)))
-    (setq-local overleaf-project-id
-                (overleaf--completing-read "Project: " collection))
-    (setq-local overleaf-document-id nil)
-    (overleaf-connect)))
+    (overleaf--completing-read "Project: " collection)))
 
 (defun overleaf--capture-reconnect-state ()
   "Capture pending local edits before they are cleared by reconnecting.
@@ -2789,7 +2840,10 @@ Requires `overleaf-cookies'.  Prompt for project/document when needed."
 (defun overleaf--ancestor-file ()
   "Return the file path for the overleaf ancestor backup."
   (when buffer-file-name
-    (pcase overleaf-ancestor-location
+    (pcase (if overleaf-workspace-root 'workspace overleaf-ancestor-location)
+      ('workspace
+       (expand-file-name (file-relative-name buffer-file-name overleaf-workspace-root)
+                         (expand-file-name ".overleaf/base" overleaf-workspace-root)))
       ('local
        (concat (file-name-directory buffer-file-name)
                "." (file-name-nondirectory buffer-file-name)
@@ -2819,9 +2873,19 @@ For an unnamed document, retain a separate buffer even if Ediff is declined."
       (buffer-name backup))))
 
 (defun overleaf--save-ancestor ()
-  "Save the current buffer state as the overleaf ancestor."
-  (when-let ((ancestor (overleaf--ancestor-file)))
-    (write-region nil nil ancestor nil 'silent)))
+  "Save the server's text of the document as the overleaf ancestor.
+That is the buffer without the edits Overleaf has not acknowledged."
+  (when-let* ((ancestor (overleaf--ancestor-file))
+              (text (or (ignore-errors
+                          (overleaf--text-before-ops
+                           (append (cl-mapcan (lambda (u) (copy-sequence (overleaf--update-edits u)))
+                                              overleaf--edits-in-flight)
+                                   overleaf--edit-queue)
+                           (overleaf--buffer-string)))
+                        (overleaf--buffer-string))))
+    (make-directory (file-name-directory ancestor) t)
+    (let ((coding-system-for-write 'utf-8-unix))
+      (write-region text nil ancestor nil 'silent))))
 
 (defun overleaf--cleanup-backup ()
   "Ask the user if they want to delete the local backup file."

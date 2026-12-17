@@ -23,7 +23,8 @@ checkout:
 
 ```sh
 emacs -Q --batch --eval '(progn (require (quote package)) (package-initialize))' \
-  -L . -l test/overleaf-sim-tests.el -f ert-run-tests-batch-and-exit
+  -L . -l test/overleaf-sim-tests.el -l test/overleaf-workspace-tests.el \
+  -f ert-run-tests-batch-and-exit
 ```
 
 These tests do not authenticate or modify any Overleaf projects.
@@ -202,10 +203,10 @@ fixed before reconnecting.
 
 Pending edits survive failed attempts. Editing is possible while waiting for a
 retry; the document is temporarily read-only during connection negotiation and
-download. When the server baseline is unchanged, pending edits replay
-automatically. Otherwise the existing conflict workflow is used. For unnamed
-documents, local text is retained in a separate `*overleaf-local-backup*` buffer
-even if the Ediff prompt is declined; save that buffer to keep it on disk.
+download. On reconnecting, the buffer rejoins from the last version it saw and
+merges whatever others changed meanwhile underneath your pending edits, without
+a prompt. If the server no longer keeps that much history, the difference to
+the current text is merged instead.
 
 ### Nicer modeline icons
 If you have a font with nerd-font symbol support you can set:
@@ -215,14 +216,46 @@ If you have a font with nerd-font symbol support you can set:
 
 
 ### Conflict Resolution and 3-Way Merging
-When reconnecting a buffer that has local changes not yet synced to Overleaf, the package will detect the discrepancy and prompt you to "Resolve conflicts with ediff?".
-
-To make conflict resolution more efficient, `overleaf.el` supports *3-way merging*. It achieves this by automatically saving a hidden "ancestor" backup of your document whenever you disconnect. When a conflict occurs later, this ancestor is used as a common base to automate the merge of non-overlapping changes.
+When you open a file whose text differs from Overleaf's, `overleaf.el` merges the
+two using an "ancestor": the Overleaf version saved when the buffer was last
+disconnected. A file unchanged since then simply takes Overleaf's version;
+changes on both sides that don't overlap are merged with `diff3` and your part
+is sent to Overleaf. Only overlapping changes prompt you to "Resolve conflicts
+with ediff?". For unnamed documents, local text is retained in a separate
+`*overleaf-local-backup*` buffer even if the Ediff prompt is declined.
 
 The location of these ancestor backups can be customized via the `overleaf-ancestor-location` variable:
 - `'local` (Default): Saves a hidden file in the same directory as the document (e.g., `.filename.overleaf-ancestor`).
 - `'centralized`: Saves all ancestor backups in a dedicated directory at `/home/user/.emacs.d/overleaf-ancestors/`.
 
+
+### Workspaces
+A workspace mirrors a whole Overleaf project, including figures and other
+binary files, in a local directory:
+
+```emacs-lisp
+(require 'overleaf-workspace)
+(overleaf-workspace-mode 1)
+```
+
+- `overleaf-workspace-clone` downloads a project into a directory.
+- With `overleaf-workspace-mode`, opening one of its documents connects it live
+  (no file-local variables are written), and while any document of a workspace
+  is connected, its other files are pulled every
+  `overleaf-workspace-pull-interval` seconds.
+- `overleaf-workspace-pull` does the same on demand. Files changed only on
+  Overleaf are updated, files changed only locally are kept (they are merged
+  into Overleaf when you open them), and changes on both sides are merged.
+  When they overlap, the local file stays untouched and
+  `overleaf-workspace-resolve` merges it with ediff.
+- `overleaf-workspace-upload` adds a local file to the project at the same
+  path, creating folders as needed; text files become live documents.
+
+Syncing is conservative: only files present in the project are synced,
+nothing is ever deleted, and new local files reach Overleaf only through
+`overleaf-workspace-upload`. The workspace keeps its state in a `.overleaf`
+directory at its root; add it to `.gitignore` if the project is under version
+control. Merging needs `diff3` (GNU diffutils).
 
 ### Keybindings
 To make Overleaf keybindings available in LaTeX buffers, bind a key to `overleaf-command-map`, like so:

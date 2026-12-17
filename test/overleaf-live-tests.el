@@ -323,5 +323,75 @@ Fail on warnings, conflicts or prompts, and restore the document after."
       (oe-live-settle (list a b))
       (should (< (- (float-time) start) 60)))))
 
+(ert-deftest oe-live-workspace-clone-pull-open-upload ()
+  (require 'overleaf-workspace)
+  (oe-live-session (a)
+    (let* ((root (file-name-as-directory (make-temp-file "oe-live-ws" t)))
+           (default-directory root)
+           (main (expand-file-name "main.tex" root))
+           (pulled nil)
+           (folder-id nil)
+           (ws-buffer nil))
+      (unwind-protect
+          (progn
+            ;; Clone.
+            (overleaf-workspace--write root (list :url (oe-live-env "OVERLEAF_TEST_URL")
+                                                  :project-id (oe-live-env "OVERLEAF_TEST_PROJECT")
+                                                  :entities nil))
+            (overleaf-workspace-pull root (lambda (r) (setq pulled r)))
+            (oe-live-wait (lambda () pulled) 60 'clone)
+            (should (equal (overleaf-workspace--read-file main nil) (oe-live-text a)))
+            ;; Server and local file change in different places, then pull.
+            (with-current-buffer a
+              (goto-char (point-max))
+              (insert "\n% remote edit"))
+            (oe-live-settle (list a))
+            (overleaf-workspace--write-file
+             main (concat "% local edit\n" (overleaf-workspace--read-file main nil)) nil)
+            (setq pulled nil)
+            (overleaf-workspace-pull root (lambda (r) (setq pulled r)))
+            (oe-live-wait (lambda () pulled) 60 'pull)
+            (should (eq (car-safe (cdr (assoc "main.tex" pulled))) :merged))
+            (let ((text (overleaf-workspace--read-file main nil)))
+              (should (string-prefix-p "% local edit\n" text))
+              (should (string-suffix-p "% remote edit" text)))
+            ;; Opening the file connects it and sends the local edit.
+            (setq ws-buffer (find-file-noselect main))
+            (with-current-buffer ws-buffer
+              (setq-local overleaf-cookies "set by the live tests")
+              (overleaf-workspace--connect-buffer))
+            (oe-live-wait (lambda () (oe-live-ready-p ws-buffer)) 90 'workspace-connect)
+            (oe-live-settle (list a ws-buffer))
+            (should (string-prefix-p "% local edit\n" (oe-live-text a)))
+            (should-not (string-match-p "Local Variables" (oe-live-text ws-buffer)))
+            ;; Upload a new document and a binary file into a new folder.
+            (overleaf-workspace--write-file (expand-file-name "probe/new.tex" root) "new doc\n" nil)
+            (overleaf-workspace--write-file (expand-file-name "probe/pic.png" root)
+                                            (unibyte-string #x89 ?P ?N ?G 0 1 2) t)
+            (overleaf-workspace-upload (expand-file-name "probe/new.tex" root))
+            (overleaf-workspace-upload (expand-file-name "probe/pic.png" root))
+            (let ((entities (plist-get (overleaf-workspace--read root) :entities)))
+              (should (eq (plist-get (cdr (assoc "probe/new.tex" entities)) :type) 'doc))
+              (should (eq (plist-get (cdr (assoc "probe/pic.png" entities)) :type) 'file)))
+            (let ((tree (overleaf-workspace--entities
+                         (overleaf-workspace--fetch-tree-sync (oe-live-env "OVERLEAF_TEST_URL")
+                                                              (oe-live-env "OVERLEAF_TEST_PROJECT")))))
+              (setq folder-id (plist-get (cdr (assoc "probe/" tree)) :id))
+              (should (assoc "probe/new.tex" tree))
+              (should (assoc "probe/pic.png" tree))))
+        (when (buffer-live-p ws-buffer)
+          (with-current-buffer ws-buffer
+            (overleaf-disconnect)
+            (set-buffer-modified-p nil))
+          (kill-buffer ws-buffer))
+        (when folder-id
+          (let ((overleaf-url (oe-live-env "OVERLEAF_TEST_URL")))
+            (plz 'delete (format "%s/project/%s/folder/%s" (overleaf--url)
+                                 (oe-live-env "OVERLEAF_TEST_PROJECT") folder-id)
+              :headers `(("Cookie" . ,(overleaf--get-cookies))
+                         ("X-Csrf-Token" . ,(overleaf-workspace--csrf-token overleaf-url))
+                         ("Origin" . ,(overleaf--url))))))
+        (delete-directory root t)))))
+
 (provide 'overleaf-live-tests)
 ;;; overleaf-live-tests.el ends here
