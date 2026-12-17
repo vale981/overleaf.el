@@ -218,5 +218,17 @@ Fail on warnings, conflicts or prompts, and restore the document after."
           (accept-process-output nil (if (zerop (cl-random 4 state)) 0.02 0))))
       (oe-live-wait (lambda () (cl-every #'oe-live-ready-p clients)) 180 'reconnect-all))))
 
+(ert-deftest oe-live-unusual-characters-round-trip ()
+  ;; What a fresh client downloads must equal the live text.  Overleaf
+  ;; stores lines split at \r, so carriage returns must not reach it.
+  (oe-live-session (a)
+    (dolist (text '("x\ry" "x\r\ny" "x\0y" "x\fy" "x\vy" "x\x7fy"
+                    "x\u2028y" "x\ufeffy" "x👩\u200d💻y" "xe\u0301y"))
+      (with-current-buffer a
+        (goto-char (point-max))
+        (insert "\n" text))
+      (oe-live-settle (list a))
+      (should (equal (oe-live-server-text) (oe-live-text a))))))
+
 (provide 'overleaf-live-tests)
 ;;; overleaf-live-tests.el ends here

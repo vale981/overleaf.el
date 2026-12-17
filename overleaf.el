@@ -1061,6 +1061,21 @@ U+FFFD, so every such character becomes two.  Return the new END."
       (set-marker pt nil)
       (set-marker end nil))))
 
+(defun overleaf--normalize-newlines (begin end)
+  "Turn carriage returns between BEGIN and END into newlines.
+Overleaf stores a document as lines split at \\r\\n, \\r and \\n, so a
+carriage return would make the stored text differ from the live one and
+every client would report the document out of sync.  Return the new END."
+  (let ((pt (copy-marker (point) t))
+        (end (copy-marker end t)))
+    (goto-char begin)
+    (while (re-search-forward "\r\n?" end t)
+      (replace-match "\n" t t))
+    (goto-char pt)
+    (prog1 (marker-position end)
+      (set-marker pt nil)
+      (set-marker end nil))))
+
 (defun overleaf--utf16-length (text)
   "Return the length of TEXT in UTF-16 code units."
   (with-temp-buffer
@@ -1837,7 +1852,7 @@ overleaf."
     (unless overleaf--is-overleaf-change
       (if overleaf--receiving
           (overleaf--reset-buffer-to overleaf--buffer-before-change)
-        (setq end (overleaf--replace-astral begin end))
+        (setq end (overleaf--replace-astral begin (overleaf--normalize-newlines begin end)))
         (let ((new (overleaf--buffer-string begin end)))
 
           (unless overleaf--change-context

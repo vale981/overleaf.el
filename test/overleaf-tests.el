@@ -692,6 +692,18 @@
               (should (equal (remove ?R text)
                              (cl-remove-if (lambda (c) (memq c removed)) letters))))))))))
 
+(ert-deftest oe-carriage-returns-become-newlines ()
+  ;; Overleaf would store them as line breaks, desynchronising every client.
+  (cl-letf (((symbol-function 'websocket-openp) (lambda (_) t)))
+    (oe-buffer "xy"
+      (oe-hooks)
+      (goto-char 2)
+      (insert "a\r\nb\rc")
+      (should (equal (buffer-string) "xa\nb\ncy"))
+      (should (= (point) 7))
+      (overleaf-queue-pending-edit (current-buffer))
+      (should (equal overleaf--edit-queue '((:p 1 :i "a\nb\nc")))))))
+
 (provide 'overleaf-tests)
 ;;; overleaf-tests.el ends here
 
