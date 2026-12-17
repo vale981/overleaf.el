@@ -36,6 +36,7 @@
 (require 'webdriver-firefox)
 (require 'webdriver-chrome)
 (require 'websocket)
+(require 'transient)
 (require 'plz)
 (require 'posframe)
 (require 'xref)
@@ -2763,6 +2764,17 @@ reached the server, so the edits to replay depend on SERVER-TEXT."
                  (format "HTTP %s: check login/project access, then reconnect with overleaf-connect."
                          status))))))))
 
+(defun overleaf--add-load-balancer-cookie (cookies response)
+  "Return COOKIES with the load balancer cookie RESPONSE sets, if any.
+overleaf.com routes the Socket.IO handshake and the websocket to the
+same backend only with this GCLB cookie."
+  (let* ((header (alist-get 'set-cookie (plz-response-headers response)))
+         (gclb (and header
+                    (save-match-data
+                      (and (string-match "\\(GCLB=.*?\\);" header)
+                           (match-string 1 header))))))
+    (if gclb (concat cookies "; " gclb) cookies)))
+
 (defun overleaf--start-connection ()
   "Begin an asynchronous connection, retaining edits until download succeeds."
   (let ((buffer (current-buffer))
@@ -2781,12 +2793,7 @@ reached the server, so the edits to replay depend on SERVER-TEXT."
           (overleaf--connection-request
            buffer token (format "%s/socket.io/socket.io.js" (overleaf--url)) cookies
            (lambda (response)
-             (let* ((header (alist-get 'set-cookie (plz-response-headers response)))
-                    (gclb (and header
-                               (save-match-data
-                                 (and (string-match "\\(GCLB=.*?\\);" header)
-                                      (match-string 1 header)))))
-                    (full-cookies (if gclb (concat cookies "; " gclb) cookies)))
+             (let ((full-cookies (overleaf--add-load-balancer-cookie cookies response)))
                (overleaf--connection-request
                 buffer token
                 (format "%s/socket.io/1/?projectId=%s&esh=1&ssp=1"
@@ -3003,6 +3010,10 @@ to the default tooltip text."
                                     help-lines)
                             "\n")))
 
+(defvar overleaf-mode-line-functions nil
+  "Functions returning extra mode line items for the current buffer.
+Each is called without arguments and returns a string or nil.")
+
 (defun overleaf--update-modeline ()
   "Update the modeline string to reflect the current connection status."
   (setq-local
@@ -3030,6 +3041,7 @@ to the default tooltip text."
        (overleaf--reconnect-timer
         (overleaf--mode-line-item "retry" "offline; automatic reconnect pending"))
        (t (overleaf--mode-line-item (if overleaf-use-nerdfont "󰌸" "X") "not connected"))))
+    (delq nil (mapcar #'funcall overleaf-mode-line-functions))
     (overleaf--mode-line-item ")")))
   (force-mode-line-update t))
 
@@ -3059,8 +3071,74 @@ to the default tooltip text."
                         "bind `overleaf-command-map' directly (see README)."
                         "1.1.4")
 
+;;;; Menu
+
+(declare-function overleaf-workspace-status-line "overleaf-workspace")
+(declare-function overleaf-workspace-root "overleaf-workspace")
+(declare-function overleaf-workspace--conflicts "overleaf-workspace")
+
+(defun overleaf--dispatch-status ()
+  "Describe the connection of the current buffer for `overleaf-dispatch'."
+  (concat
+   (propertize "Overleaf" 'face 'transient-heading)
+   (propertize
+    (cond ((overleaf--connected-p)
+           (format "  connected, %s"
+                   (if overleaf--edit-queue
+                       (format "%d edit(s) to send" (length overleaf--edit-queue))
+                     "up to date")))
+          (overleaf--connection-token "  connecting")
+          (overleaf--reconnect-timer "  offline, reconnecting")
+          (overleaf-document-id "  not connected")
+          (t "  this buffer is not an Overleaf document"))
+    'face 'transient-inactive-value)))
+
+(defun overleaf--in-workspace-p ()
+  "Return non-nil if the current file or directory is in a workspace."
+  (and (require 'overleaf-workspace nil t) (overleaf-workspace-root)))
+
+(defun overleaf--dispatch-workspace-status ()
+  "Describe the workspace of the current buffer for `overleaf-dispatch'."
+  (concat (propertize "Workspace" 'face 'transient-heading)
+          (when (overleaf--in-workspace-p)
+            (propertize (concat "  " (overleaf-workspace-status-line))
+                        'face 'transient-inactive-value))))
+
+;;;###autoload (autoload 'overleaf-dispatch "overleaf" nil t)
+(transient-define-prefix overleaf-dispatch ()
+  "Show the Overleaf commands and the status of the current buffer."
+  [:description overleaf--dispatch-status
+   ["Connection"
+    ("c" "Connect" overleaf-connect)
+    ("d" "Disconnect" overleaf-disconnect :inapt-if-not overleaf--connected-p)
+    ("f" "Open a project document" overleaf-find-file)
+    ("b" "Browse project" overleaf-browse-project :inapt-if-not (lambda () overleaf-project-id))]
+   ["Collaboration"
+    ("t" overleaf-toggle-track-changes
+     :description (lambda () (format "Track changes (%s)" (if overleaf-track-changes "on" "off"))))
+    ("a" overleaf-toggle-auto-save
+     :description (lambda () (format "Auto-save (%s)" (if overleaf-auto-save "on" "off"))))
+    ("g" "Go to a cursor" overleaf-goto-cursor :inapt-if-not overleaf--other-users-p)
+    ("u" "List users" overleaf-list-users :inapt-if-not overleaf--other-users-p)]
+   ["Login"
+    ("l" "Log in" overleaf-login)
+    ("L" "Log in with a browser" overleaf-login-via-browser)]]
+  [:description overleaf--dispatch-workspace-status
+   [("C" "Clone a project" overleaf-workspace-clone)
+    ("S" "Status" overleaf-workspace-status :inapt-if-not overleaf--in-workspace-p)
+    ("F" "Pull" overleaf-workspace-pull :inapt-if-not overleaf--in-workspace-p)]
+   [("U" "Upload a file" overleaf-workspace-upload :inapt-if-not overleaf--in-workspace-p)
+    ("R" "Resolve a conflict" overleaf-workspace-resolve
+     :inapt-if-not (lambda () (and (overleaf--in-workspace-p)
+                                   (overleaf-workspace--conflicts (overleaf-workspace-root)))))
+    ("W" overleaf-workspace-mode
+     :description (lambda () (format "Workspace mode (%s)"
+                                     (if (bound-and-true-p overleaf-workspace-mode) "on" "off"))))]])
+
 ;;;###autoload
 (defvar-keymap overleaf-command-map
+  "?" #'overleaf-dispatch
+  "m" #'overleaf-dispatch
   "c" #'overleaf-connect
   "d" #'overleaf-disconnect
   "t" #'overleaf-toggle-track-changes

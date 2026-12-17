@@ -201,5 +201,44 @@ Return (BUFFER-TEXT QUEUED-EDITS CONFLICT)."
       (overleaf--write-buffer-variables))
     (should (equal (buffer-string) ""))))
 
+(ert-deftest ow-status-shows-every-state ()
+  (ow-with-workspace ow-tree '(("d-main" . "a\nb\nc\n") ("d-sec" . "s\n") ("x-plot" . "img"))
+    (ow-pull)
+    (ow-set-file "main.tex" "changed\n")
+    (delete-file "figs/plot.png")
+    (ow-set-file "new.tex" "mine\n")
+    (ow-set-file "main.aux" "build output\n")
+    (ow-set-file "figs/sec.tex" "LOCAL\n")
+    (setq ow-remote '(("d-main" . "a\nb\nc\n") ("d-sec" . "REMOTE\n") ("x-plot" . "img")))
+    (ow-pull)
+    (delete-file "figs/plot.png")
+    (let ((states (overleaf-workspace--file-states default-directory)))
+      (should (eq (alist-get "main.tex" states nil nil #'equal) 'modified))
+      (should (eq (alist-get "figs/sec.tex" states nil nil #'equal) 'conflict))
+      (should (eq (alist-get "figs/plot.png" states nil nil #'equal) 'missing))
+      (should (eq (alist-get "new.tex" states nil nil #'equal) 'local))
+      (should-not (assoc "main.aux" states)))
+    (should (string-match-p "1 to resolve" (overleaf-workspace-status-line default-directory)))
+    (with-temp-buffer
+      (setq-local overleaf-workspace-root default-directory)
+      (should (equal (substring-no-properties (overleaf-workspace--mode-line)) " !1")))
+    (overleaf-workspace-status default-directory)
+    (with-current-buffer (format "*overleaf: %s*"
+                                 (file-name-nondirectory (directory-file-name default-directory)))
+      (should (= (length tabulated-list-entries) 4))
+      (kill-buffer))))
+
+(ert-deftest ow-dispatch-menu-shows-workspace-status ()
+  (ow-with-workspace ow-tree '(("d-main" . "m\n") ("d-sec" . "s\n") ("x-plot" . "img"))
+    (ow-pull)
+    (unwind-protect
+        (progn
+          (overleaf-dispatch)
+          (let ((menu (with-current-buffer " *transient*"
+                        (buffer-substring-no-properties (point-min) (point-max)))))
+            (should (string-match-p "Workspace  pulled .* (3 updated)" menu))
+            (should (string-match-p "F Pull" menu))))
+      (transient-quit-all))))
+
 (provide 'overleaf-workspace-tests)
 ;;; overleaf-workspace-tests.el ends here

@@ -34,6 +34,13 @@
   "Seconds between background pulls of a workspace with a live document."
   :type 'number)
 
+(defcustom overleaf-workspace-ignored-files
+  '("\\`\\." "/\\." "~\\'" "\\`#.*#\\'"
+    "\\.\\(aux\\|log\\|out\\|toc\\|lof\\|lot\\|fls\\|fdb_latexmk\\|synctex\\.gz\\|bbl\\|blg\\|bcf\\|run\\.xml\\|nav\\|snm\\|vrb\\|elc\\)\\'")
+  "Regexps for workspace files never offered for upload.
+They are matched against paths relative to the workspace root."
+  :type '(repeat regexp))
+
 ;;;; Metadata
 
 (defun overleaf-workspace-root (&optional file)
@@ -126,43 +133,58 @@ ERRBACK is called with a description if that fails."
                    (setq done t)
                    (funcall errback why))))
          (headers `(("Cookie" . ,cookies) ("Origin" . ,base))))
-    (plz 'get (format "%s/socket.io/1/?projectId=%s&esh=1&ssp=1" base project-id)
-      :as 'string :headers headers :connect-timeout 10 :timeout 20
-      :then
-      (lambda (handshake)
-        (let ((ws-id (car (string-split handshake ":"))) (ws nil))
-          (setq ws
-                (websocket-open
-                 (replace-regexp-in-string
-                  "\\`http" "ws"
-                  (format "%s/socket.io/1/websocket/%s?projectId=%s&esh=1&ssp=1"
-                          base ws-id project-id))
-                 :custom-header-alist headers
-                 :on-message
-                 (lambda (socket frame)
-                   (let ((text (websocket-frame-text frame)))
-                     (when (string-match "\\`5:::\\({.*\\)\\'" text)
-                       (let* ((message (json-parse-string (match-string 1 text)
-                                                          :object-type 'plist
-                                                          :array-type 'list))
-                              (name (plist-get message :name))
-                              (args (car (plist-get message :args))))
-                         (cond
-                          ((equal name "joinProjectResponse")
-                           (unless done
-                             (setq done t)
-                             (websocket-close socket)
-                             (funcall callback
-                                      (car (plist-get (plist-get args :project) :rootFolder)))))
-                          ((equal name "connectionRejected")
-                           (websocket-close socket)
-                           (funcall fail (format "connection rejected: %S" args))))))))
-                 :on-close (lambda (_) (funcall fail "connection closed"))))
-          (run-with-timer 30 nil (lambda ()
-                                   (when (and (not done) (websocket-openp ws))
-                                     (websocket-close ws))
-                                   (funcall fail "timed out")))))
-      :else (lambda (err) (funcall fail (format "handshake failed: %S" (plz-error-message err)))))))
+    ;; As `overleaf--start-connection' does: on overleaf.com the handshake
+    ;; and the websocket must carry the load balancer cookie.
+    (plz 'get (format "%s/socket.io/socket.io.js" base)
+         :as 'response :headers headers :connect-timeout 10 :timeout 20
+         :then
+         (lambda (response)
+           (setq headers `(("Cookie" . ,(overleaf--add-load-balancer-cookie cookies response))
+                           ("Origin" . ,base)))
+           (plz 'get (format "%s/socket.io/1/?projectId=%s&esh=1&ssp=1" base project-id)
+                :as 'string :headers headers :connect-timeout 10 :timeout 20
+                :then
+                (lambda (handshake)
+                  (let ((ws-id (car (string-split handshake ":"))) (ws nil))
+                    (setq ws
+                          (websocket-open
+                           (replace-regexp-in-string
+                            "\\`http" "ws"
+                            (format "%s/socket.io/1/websocket/%s?projectId=%s&esh=1&ssp=1"
+                                    base ws-id project-id))
+                           :custom-header-alist headers
+                           :on-message
+                           (lambda (socket frame)
+                             (let ((text (websocket-frame-text frame)))
+                               (when (string-match "\\`5:::\\({.*\\)\\'" text)
+                                 (let* ((message (json-parse-string (match-string 1 text)
+                                                                    :object-type 'plist
+                                                                    :array-type 'list))
+                                        (name (plist-get message :name))
+                                        (args (car (plist-get message :args))))
+                                   (cond
+                                    ((equal name "joinProjectResponse")
+                                     (unless done
+                                       (setq done t)
+                                       (websocket-close socket)
+                                       (funcall callback
+                                                (car (plist-get (plist-get args :project) :rootFolder)))))
+                                    ((equal name "connectionRejected")
+                                     (websocket-close socket)
+                                     (funcall fail (format "connection rejected: %S" args))))))))
+                           :on-close (lambda (_) (funcall fail "connection closed"))))
+                    (run-with-timer 30 nil (lambda ()
+                                             (when (and (not done) (websocket-openp ws))
+                                               (websocket-close ws))
+                                             (funcall fail "timed out")))))
+                :else (lambda (err) (funcall fail (overleaf-workspace--http-failure "handshake" err)))))
+         :else (lambda (err) (funcall fail (overleaf-workspace--http-failure "socket.io.js" err))))))
+
+(defun overleaf-workspace--http-failure (what err)
+  "Describe the failed request WHAT with the plz error ERR."
+  (if-let* ((response (plz-error-response err)))
+      (format "%s failed: HTTP %s" what (plz-response-status response))
+    (format "%s failed: %s" what (or (plz-error-message err) (plz-error-curl-error err)))))
 
 (defun overleaf-workspace--fetch-tree-sync (url project-id)
   "Return the root folder of PROJECT-ID on URL, waiting for it."
@@ -233,7 +255,8 @@ Documents arrive as text, files as raw bytes."
       :headers `(("Cookie" . ,(overleaf--get-cookies)))
       :then (lambda (bytes)
               (funcall then (if doc (decode-coding-string bytes 'utf-8-unix) bytes)))
-      :else (lambda (err) (funcall fail (plz-error-message err))))))
+      :else (lambda (err)
+              (funcall fail (overleaf-workspace--http-failure (file-name-nondirectory url) err))))))
 
 (defun overleaf-workspace--sync-entity (root meta entity old report done)
   "Bring the closed file of ENTITY in ROOT up to date, then call DONE.
@@ -331,6 +354,7 @@ is called with the results, an alist of (PATH . WHAT)."
         (when (called-interactively-p 'any)
           (message "Overleaf: a pull of %s is already running" root))
       (push root overleaf-workspace--pulling)
+      (overleaf-workspace--refresh root)
       (let* ((meta (overleaf-workspace--read root))
              (results nil)
              (report (lambda (path what) (push (cons path what) results)))
@@ -340,7 +364,11 @@ is called with the results, an alist of (PATH . WHAT)."
                            (unless (or (assoc (car old) entities)
                                        (eq (plist-get (cdr old) :type) 'folder))
                              (funcall report (car old) :gone)))
-                         (overleaf-workspace--write root (plist-put meta :entities entities))
+                         (setq meta (plist-put meta :entities entities))
+                         (setq meta (plist-put meta :last-pull (format-time-string "%F %T")))
+                         (setq meta (plist-put meta :last-result (overleaf-workspace--summary results)))
+                         (overleaf-workspace--write root meta)
+                         (overleaf-workspace--refresh root)
                          (when (or callback (called-interactively-p 'any)
                                    (seq-some (lambda (r) (not (memq (cdr r) '(:synced :live :keep))))
                                              results))
@@ -363,6 +391,7 @@ is called with the results, an alist of (PATH . WHAT)."
               (lambda () (funcall finished entities)))))
          (lambda (why)
            (setq overleaf-workspace--pulling (delete root overleaf-workspace--pulling))
+           (overleaf-workspace--refresh root)
            (message "Overleaf: could not pull %s: %s" (abbreviate-file-name root) why)))))))
 
 ;;;###autoload
@@ -403,13 +432,14 @@ is called with the results, an alist of (PATH . WHAT)."
       (rename-file remote (overleaf-workspace--base-file root path) t))))
 
 ;;;###autoload
-(defun overleaf-workspace-resolve ()
-  "Merge the next file whose local and server changes overlapped.
+(defun overleaf-workspace-resolve (&optional path)
+  "Merge PATH, or the next file whose local and server changes overlapped.
 Documents are merged with ediff against the last synced version; for
 binary files, choose which version to keep."
-  (interactive)
+  (interactive (list (overleaf-workspace--path-at-point)))
   (let* ((root (or (overleaf-workspace-root) (user-error "Not in an Overleaf workspace")))
-         (path (or (car (overleaf-workspace--conflicts root))
+         (path (or (and path (member path (overleaf-workspace--conflicts root)) path)
+                   (car (overleaf-workspace--conflicts root))
                    (user-error "No conflicts in %s" root)))
          (file (expand-file-name path root))
          (remote (overleaf-workspace--remote-file root path))
@@ -420,6 +450,7 @@ binary files, choose which version to keep."
           (unless (y-or-n-p (format "Keep your local version of %s? " path))
             (copy-file remote file t))
           (overleaf-workspace--resolved root path)
+          (overleaf-workspace--refresh root)
           (message "Overleaf: resolved %s" path))
       (ediff-merge-files-with-ancestor
        file remote base
@@ -428,6 +459,7 @@ binary files, choose which version to keep."
                          (lambda ()
                            (when (file-exists-p remote)
                              (overleaf-workspace--resolved root path)
+                             (overleaf-workspace--refresh root)
                              (message "Overleaf: resolved %s" path)))
                          nil t)))
        file))))
@@ -479,7 +511,11 @@ binary files, choose which version to keep."
   "Add the local FILE of a workspace to its Overleaf project.
 Text files become documents edited live from then on; others become
 binary files.  Missing folders are created."
-  (interactive (list (read-file-name "Upload to Overleaf: " nil buffer-file-name t)))
+  (interactive (list (read-file-name "Upload to Overleaf: " nil
+                                     (or (and (overleaf-workspace--path-at-point)
+                                              (expand-file-name (overleaf-workspace--path-at-point)))
+                                         buffer-file-name)
+                                     t)))
   (let* ((file (expand-file-name file))
          (root (or (overleaf-workspace-root file) (user-error "%s is not in an Overleaf workspace" file)))
          (path (file-relative-name file root))
@@ -519,7 +555,142 @@ binary files.  Missing folders are created."
       (overleaf-workspace--write root meta)
       (when-let* ((buffer (find-buffer-visiting file)))
         (with-current-buffer buffer (overleaf-workspace--connect-buffer)))
+      (overleaf-workspace--refresh root)
       (message "Overleaf: uploaded %s as a %s" path type))))
+
+;;;; Status
+
+(defun overleaf-workspace-status-line (&optional root)
+  "Summarize the state of the workspace ROOT in one line."
+  (let* ((root (or root (overleaf-workspace-root)))
+         (meta (ignore-errors (overleaf-workspace--read root)))
+         (conflicts (length (overleaf-workspace--conflicts root))))
+    (string-join
+     (delq nil
+           (list (cond ((member root overleaf-workspace--pulling) "pulling...")
+                       ((plist-get meta :last-pull)
+                        (format "pulled %s (%s)" (plist-get meta :last-pull)
+                                (plist-get meta :last-result)))
+                       (t "never pulled"))
+                 (and (> conflicts 0) (format "%d to resolve" conflicts))
+                 (and (not (bound-and-true-p overleaf-workspace-mode)) "workspace mode off")))
+     ", ")))
+
+(defun overleaf-workspace--mode-line ()
+  "Mode line item for buffers in a workspace."
+  (when overleaf-workspace-root
+    (let ((conflicts (length (overleaf-workspace--conflicts overleaf-workspace-root)))
+          (pulling (member overleaf-workspace-root overleaf-workspace--pulling)))
+      (when (or pulling (> conflicts 0))
+        (propertize (concat " " (if pulling "↻" "") (if (> conflicts 0) (format "!%d" conflicts) ""))
+                    'help-echo (overleaf-workspace-status-line overleaf-workspace-root))))))
+
+(add-hook 'overleaf-mode-line-functions #'overleaf-workspace--mode-line)
+
+(defun overleaf-workspace--refresh (root)
+  "Update the mode lines and status buffer showing the workspace ROOT."
+  (dolist (buffer (buffer-list))
+    (with-current-buffer buffer
+      (cond ((and (equal overleaf-workspace-root root) overleaf-mode)
+             (overleaf--update-modeline))
+            ((and (derived-mode-p 'overleaf-workspace-status-mode)
+                  (equal default-directory root))
+             (overleaf-workspace--status-refresh)
+             (tabulated-list-print t))))))
+
+(defun overleaf-workspace--file-states (root)
+  "Return (PATH . STATE) for the files of the workspace ROOT.
+STATE is one of live, synced, modified, conflict, missing and local."
+  (let* ((meta (overleaf-workspace--read root))
+         (conflicts (overleaf-workspace--conflicts root))
+         (entities (seq-remove (lambda (e) (eq (plist-get (cdr e) :type) 'folder))
+                               (plist-get meta :entities)))
+         (states
+          (mapcar
+           (lambda (entity)
+             (let* ((path (car entity))
+                    (binary (eq (plist-get (cdr entity) :type) 'file))
+                    (local (overleaf-workspace--read-file (expand-file-name path root) binary)))
+               (cons path
+                     (cond ((member path conflicts) 'conflict)
+                           ((overleaf-workspace--live-buffer root path) 'live)
+                           ((null local) 'missing)
+                           ((if binary
+                                (equal (overleaf-workspace--hash local) (plist-get (cdr entity) :hash))
+                              (equal local (overleaf-workspace--read-file
+                                            (overleaf-workspace--base-file root path) nil)))
+                            'synced)
+                           (t 'modified)))))
+           entities))
+         (local-only
+          (seq-remove
+           (lambda (path)
+             (or (assoc path entities)
+                 (seq-some (lambda (re) (string-match-p re path)) overleaf-workspace-ignored-files)))
+           (mapcar (lambda (file) (file-relative-name file root))
+                   (directory-files-recursively
+                    root "" nil (lambda (dir) (not (string-prefix-p "." (file-name-nondirectory dir)))))))))
+    (append states (mapcar (lambda (path) (cons path 'local)) local-only))))
+
+(defconst overleaf-workspace--state-descriptions
+  '((live . ("live" success)) (synced . ("synced" shadow))
+    (modified . ("changed locally" warning)) (conflict . ("to resolve" error))
+    (missing . ("missing locally" warning)) (local . ("not uploaded" font-lock-comment-face)))
+  "How the status buffer shows each file state.")
+
+(defun overleaf-workspace--status-refresh ()
+  "Recompute the entries of the status buffer."
+  (setq tabulated-list-entries
+        (mapcar (lambda (state)
+                  (pcase-let ((`(,text ,face) (alist-get (cdr state) overleaf-workspace--state-descriptions)))
+                    (list (car state) (vector (propertize text 'face face) (car state)))))
+                (sort (overleaf-workspace--file-states default-directory)
+                      (lambda (a b) (string< (car a) (car b))))))
+  (setq header-line-format
+        (concat " " (overleaf-workspace-status-line default-directory))))
+
+(defun overleaf-workspace--path-at-point ()
+  "The workspace path on the current line of the status buffer, if any."
+  (and (derived-mode-p 'overleaf-workspace-status-mode) (tabulated-list-get-id)))
+
+(defun overleaf-workspace-status-visit ()
+  "Visit the file on the current line."
+  (interactive)
+  (find-file (expand-file-name (or (overleaf-workspace--path-at-point) (user-error "No file here")))))
+
+(defun overleaf-workspace-status-pull ()
+  "Pull the workspace of this status buffer."
+  (interactive)
+  (overleaf-workspace-pull default-directory))
+
+(defvar-keymap overleaf-workspace-status-mode-map
+  :parent tabulated-list-mode-map
+  "RET" #'overleaf-workspace-status-visit
+  "F" #'overleaf-workspace-status-pull
+  "U" #'overleaf-workspace-upload
+  "R" #'overleaf-workspace-resolve
+  "?" #'overleaf-dispatch)
+
+(define-derived-mode overleaf-workspace-status-mode tabulated-list-mode "Overleaf Workspace"
+  "List the files of an Overleaf workspace and their state.
+\{overleaf-workspace-status-mode-map}"
+  (setq tabulated-list-format [("State" 16 t) ("File" 60 t)]
+        tabulated-list-padding 2)
+  (add-hook 'tabulated-list-revert-hook #'overleaf-workspace--status-refresh nil t)
+  (tabulated-list-init-header))
+
+;;;###autoload
+(defun overleaf-workspace-status (&optional root)
+  "Show the files of the workspace ROOT and their state."
+  (interactive)
+  (let ((root (or root (overleaf-workspace-root) (user-error "Not in an Overleaf workspace"))))
+    (with-current-buffer (get-buffer-create
+                          (format "*overleaf: %s*" (file-name-nondirectory (directory-file-name root))))
+      (setq default-directory root)
+      (overleaf-workspace-status-mode)
+      (overleaf-workspace--status-refresh)
+      (tabulated-list-print)
+      (pop-to-buffer (current-buffer)))))
 
 ;;;; Live editing
 

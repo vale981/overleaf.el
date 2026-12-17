@@ -251,6 +251,14 @@ binary files, in a local directory:
 - `overleaf-workspace-upload` adds a local file to the project at the same
   path, creating folders as needed; text files become live documents.
 
+`overleaf-workspace-status` lists every file of the workspace with its state:
+live, synced, changed locally, to resolve, missing locally, or not uploaded
+(build artifacts like `.aux` and `.log` files are left out; see
+`overleaf-workspace-ignored-files`). In that buffer, `RET` visits a file, `F`
+pulls, `U` uploads the file at point, `R` resolves it, `g` refreshes and `?`
+opens the menu. The mode line of workspace documents shows `↻` while pulling
+and `!N` when N files need resolving.
+
 Syncing is conservative: only files present in the project are synced,
 nothing is ever deleted, and new local files reach Overleaf only through
 `overleaf-workspace-upload`. The workspace keeps its state in a `.overleaf`
@@ -282,6 +290,7 @@ To make Overleaf keybindings available in LaTeX buffers, bind a key to `overleaf
 ```
 
 The available keybindings are then:
+  - `[prefix] ?` or `[prefix] m` - the Overleaf menu (see below)
   - `[prefix] c` - (re)-connect
   - `[prefix] d` - disconnect
   - `[prefix] t` - toggle track-changes
@@ -290,6 +299,17 @@ The available keybindings are then:
   - `[prefix] f` - find file
   - `[prefix] g` - go to the cursor of another user
   - `[prefix] l` - list users' cursor positions in an xref buffer
+
+### Menu
+`M-x overleaf-dispatch` opens a transient menu, in the style of magit, with all
+Overleaf commands. Its header shows whether the current buffer is connected
+and how many edits are waiting to be sent, and, in a workspace, when it was
+last pulled, with what result, and how many files need resolving. Commands
+that don't apply right now are greyed out. Bind it directly if you like:
+
+```elisp
+(keymap-global-set "C-c o" #'overleaf-dispatch)
+```
 
 
 ## Troubleshooting
