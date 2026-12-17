@@ -290,7 +290,7 @@ To make Overleaf keybindings available in LaTeX buffers, bind a key to `overleaf
 ```
 
 The available keybindings are then:
-  - `[prefix] ?` or `[prefix] m` - the Overleaf menu (see below)
+  - `[prefix] m` (or `[prefix] ?`) - the Overleaf menu (see below)
   - `[prefix] c` - (re)-connect
   - `[prefix] d` - disconnect
   - `[prefix] t` - toggle track-changes
@@ -301,15 +301,11 @@ The available keybindings are then:
   - `[prefix] l` - list users' cursor positions in an xref buffer
 
 ### Menu
-`M-x overleaf-dispatch` opens a transient menu, in the style of magit, with all
-Overleaf commands. Its header shows whether the current buffer is connected
-and how many edits are waiting to be sent, and, in a workspace, when it was
-last pulled, with what result, and how many files need resolving. Commands
-that don't apply right now are greyed out. Bind it directly if you like:
-
-```elisp
-(keymap-global-set "C-c o" #'overleaf-dispatch)
-```
+`[prefix] m` (or `M-x overleaf-dispatch`) opens a transient menu, in the style
+of magit, with all Overleaf commands. Its header shows whether the current
+buffer is connected and how many edits are waiting to be sent, and, in a
+workspace, when it was last pulled, with what result, and how many files need
+resolving. Commands that don't apply right now are greyed out.
 
 
 ## Troubleshooting
