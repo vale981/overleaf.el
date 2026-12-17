@@ -18,23 +18,13 @@ jobs:
       run: |
         emacs --version
         git clone https://github.com/riscy/melpazoid.git ~/melpazoid
-    # melpazoid builds its image quietly, and the Dockerfile pipes curl
-    # into tar without pipefail, so a failed source download only shows
-    # up as "exit code: 2".  Report the download and use GNU's mirror
-    # redirector if kernel.org does not serve it.
-    - name: Check the Emacs source download
+    # melpazoid builds its image with --quiet, which hides why a build
+    # fails.  Build it here with output first; melpazoid then reuses the
+    # cached layers.
+    - name: Build melpazoid's image
       run: |
-        dockerfile=~/melpazoid/docker/Dockerfile
-        version=$(sed -n 's/^ENV EMACS_VERSION=//p' "$dockerfile")
-        kernel=https://mirrors.kernel.org/gnu/emacs/emacs-$version.tar.gz
-        gnu=https://ftpmirror.gnu.org/emacs/emacs-$version.tar.gz
-        for url in "$kernel" "$gnu"; do
-          echo "$url: HTTP $(curl -sSL -r 0-1023 -o /dev/null -w '%{http_code}' "$url" || true)"
-        done
-        if ! curl -fsSL -r 0-1023 -o /dev/null "$kernel"; then
-          sed -i 's#https://mirrors.kernel.org/gnu/emacs/#https://ftpmirror.gnu.org/emacs/#' "$dockerfile"
-          echo "Using $gnu instead"
-        fi
+        touch ~/melpazoid/_requirements.el ~/melpazoid/_native_deps
+        make -C ~/melpazoid image DOCKER_OUTPUT=--progress=plain
     - name: Run
       env:
         LOCAL_REPO: ${{ github.workspace }}
