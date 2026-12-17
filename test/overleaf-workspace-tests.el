@@ -178,6 +178,129 @@
       (should (eq (cdr (assoc "main.tex" (ow-pull))) :write))
       (should (equal (ow-file "main.tex") "m\n")))))
 
+;;;; Pushing to a fake server
+
+(defvar ow-versions nil
+  "Fake server versions by document id.")
+(defvar ow-inbox nil
+  "Messages the fake server has yet to deliver, oldest first.")
+(defvar ow-reject nil
+  "Non-nil makes the fake server refuse updates with this message.")
+
+(defun ow-server-receive (text)
+  "Answer the client's Socket.IO message TEXT as Overleaf would."
+  (let ((reply
+         (cond
+          ((string-match "\\`5:1\\+::\\(.*\\)\\'" text)
+           (let* ((id (car (plist-get (json-parse-string (match-string 1 text) :object-type 'plist
+                                                         :array-type 'list)
+                                      :args))))
+             (format "6:::1+[null,%s,%d,[],{}]"
+                     (json-encode (vconcat (split-string (cdr (assoc id ow-remote)) "\n")))
+                     (alist-get id ow-versions 0 nil #'equal))))
+          ((string-match "\\`5:2\\+::\\(.*\\)\\'" text)
+           (pcase-let* ((`(,id ,update) (plist-get (json-parse-string
+                                                     (match-string 1 text)
+                                                     :object-type 'plist :array-type 'list)
+                                                    :args))
+                        (version (alist-get id ow-versions 0 nil #'equal))
+                        (new (overleaf--apply-ops-to-text (cdr (assoc id ow-remote))
+                                                          (plist-get update :op))))
+             (cond
+              (ow-reject (format "6:::2+[{\"message\":\"%s\"}]" ow-reject))
+              ((not (eql (plist-get update :v) version)) "6:::2+[{\"message\":\"Version mismatch\"}]")
+              ((not (equal (plist-get update :hash) (overleaf--hash new)))
+               "6:::2+[{\"message\":\"Invalid hash\"}]")
+              (t (setq ow-remote (cons (cons id new)
+                                       (seq-remove (lambda (e) (equal (car e) id)) ow-remote)))
+                 (setf (alist-get id ow-versions nil nil #'equal) (1+ version))
+                 "6:::2")))))))
+    (when reply (setq ow-inbox (append ow-inbox (list reply))))))
+
+(defun ow-push ()
+  "Push the current workspace to the fake server and return the results."
+  (let ((results nil)
+        (session (make-overleaf-workspace--session :socket 'ow-socket)))
+    (cl-letf (((symbol-function 'overleaf-workspace--open)
+               (lambda (_url _project on-joined _errback) (funcall on-joined session ow-tree)))
+              ((symbol-function 'websocket-send-text) (lambda (_ text) (ow-server-receive text)))
+              ((symbol-function 'websocket-openp) (lambda (socket) (eq socket 'ow-socket)))
+              ((symbol-function 'websocket-close) #'ignore))
+      (overleaf-workspace-push (overleaf-workspace-root) (lambda (r) (setq results r)))
+      (while ow-inbox
+        (let ((message (pop ow-inbox)))
+          (when-let* ((handler (overleaf-workspace--session-handler session)))
+            (funcall handler message)))))
+    results))
+
+(defmacro ow-with-server (remote &rest body)
+  "Run BODY in a pulled workspace of `ow-tree' whose server holds REMOTE."
+  (declare (indent 1))
+  `(ow-with-workspace ow-tree ,remote
+     (let ((ow-versions nil) (ow-inbox nil) (ow-reject nil))
+       (ow-pull)
+       ,@body)))
+
+(defun ow-base (path)
+  (overleaf-workspace--read-file (overleaf-workspace--base-file default-directory path) nil))
+
+(ert-deftest ow-push-sends-local-changes ()
+  (ow-with-server '(("d-main" . "a\nb\nc\n") ("d-sec" . "s\n") ("x-plot" . "img"))
+    (ow-set-file "main.tex" "a\nB\nc\nd\n")
+    (should (equal (ow-push) '(("main.tex" . :pushed))))
+    (should (equal (cdr (assoc "d-main" ow-remote)) "a\nB\nc\nd\n"))
+    (should (equal (ow-base "main.tex") "a\nB\nc\nd\n"))
+    (should (eq (alist-get "main.tex" (overleaf-workspace--file-states default-directory)
+                           nil nil #'equal)
+                'synced))
+    ;; Nothing is left to push, and a pull finds nothing new.
+    (should-not (ow-push))
+    (should (eq (cdr (assoc "main.tex" (ow-pull))) :synced))))
+
+(ert-deftest ow-push-leaves-documents-changed-on-overleaf ()
+  (ow-with-server '(("d-main" . "a\nb\nc\n") ("d-sec" . "s\n") ("x-plot" . "img"))
+    (ow-set-file "main.tex" "A\nb\nc\n")
+    (setq ow-remote (cons '("d-main" . "a\nb\nC\n") ow-remote))
+    (should (equal (ow-push) '(("main.tex" :failed "changed on Overleaf; pull first"))))
+    (should (equal (cdr (assoc "d-main" ow-remote)) "a\nb\nC\n"))
+    ;; Pulling merges both sides; then the merge goes up.
+    (ow-pull)
+    (should (equal (ow-push) '(("main.tex" . :pushed))))
+    (should (equal (cdr (assoc "d-main" ow-remote)) "A\nb\nC\n"))))
+
+(ert-deftest ow-push-sends-resolved-conflicts ()
+  (ow-with-server '(("d-main" . "m\n") ("d-sec" . "one\ntwo\n") ("x-plot" . "img"))
+    (ow-set-file "figs/sec.tex" "LOCAL\ntwo\n")
+    (setq ow-remote (cons '("d-sec" . "REMOTE\ntwo\n") ow-remote))
+    (ow-pull)
+    (should (equal (overleaf-workspace--conflicts default-directory) '("figs/sec.tex")))
+    ;; A file waiting to be resolved is not pushed.
+    (should-not (ow-push))
+    (overleaf-workspace--finish-resolve default-directory "figs/sec.tex" "BOTH\ntwo\n")
+    (should (equal (ow-push) '(("figs/sec.tex" . :pushed))))
+    (should (equal (cdr (assoc "d-sec" ow-remote)) "BOTH\ntwo\n"))
+    (should-not (overleaf-workspace--conflicts default-directory))))
+
+(ert-deftest ow-push-stores-text-as-overleaf-does ()
+  (ow-with-server '(("d-main" . "a\n") ("d-sec" . "s\n") ("x-plot" . "img"))
+    (ow-set-file "main.tex" "a\r\nb 𝑠\n")
+    (should (equal (ow-push) '(("main.tex" . :pushed))))
+    (should (equal (cdr (assoc "d-main" ow-remote)) "a\nb ��\n"))
+    ;; The local file and the base match the server, so nothing stays modified.
+    (should (equal (ow-file "main.tex") "a\nb ��\n"))
+    (should (equal (ow-base "main.tex") "a\nb ��\n"))))
+
+(ert-deftest ow-push-keeps-refused-changes ()
+  (ow-with-server '(("d-main" . "a\n") ("d-sec" . "s\n") ("x-plot" . "img"))
+    (ow-set-file "main.tex" "b\n")
+    (ow-set-file "figs/sec.tex" "t\n")
+    (setq ow-reject "Delete component does not match")
+    (should (equal (sort (ow-push) (lambda (a b) (string< (car a) (car b))))
+                   '(("figs/sec.tex" :failed "Delete component does not match")
+                     ("main.tex" :failed "Delete component does not match"))))
+    (should (equal (ow-base "main.tex") "a\n"))
+    (should (equal (ow-file "main.tex") "b\n"))))
+
 (ert-deftest ow-pull-skips-unsaved-buffers ()
   (ow-with-workspace ow-tree '(("d-main" . "m\n") ("d-sec" . "s\n") ("x-plot" . "img"))
     (ow-pull)
@@ -367,12 +490,12 @@ interrupted resolve used to.  Return (FILE CONFLICTS BASE LEFTOVERS)."
       (revert-buffer)
       (let ((text (buffer-substring-no-properties (point-min) (point-max))))
         (should (string-match-p "RET visit +d diff +U upload +r resolve" text))
-        (should (string-match-p "F pull +g refresh +i show ignored +\\? menu +m all Overleaf commands" text)))
+        (should (string-match-p "F pull +P push +g refresh +i show ignored +\\? menu +m all Overleaf commands" text)))
       ;; Every listed key runs the command it is listed for.
       (pcase-dolist (`(,key . ,command)
                      '(("RET" . overleaf-workspace-status-visit) ("d" . overleaf-workspace-diff)
                        ("U" . overleaf-workspace-status-upload) ("r" . overleaf-workspace-resolve)
-                       ("F" . overleaf-workspace-status-pull) ("g" . revert-buffer)
+                       ("F" . overleaf-workspace-status-pull) ("P" . overleaf-workspace-push) ("g" . revert-buffer)
                        ("i" . overleaf-workspace-status-toggle-ignored)
                        ("?" . overleaf-workspace-status-dispatch) ("m" . overleaf-dispatch)))
         (should (eq (keymap-lookup overleaf-workspace-status-mode-map key) command)))

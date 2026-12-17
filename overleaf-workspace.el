@@ -37,6 +37,7 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'overleaf)
 (require 'plz)
 (require 'websocket)
@@ -139,18 +140,26 @@ Folder paths end in a slash; the root folder's is \"\"."
                   (overleaf-workspace--entities sub (concat prefix (plist-get sub :name) "/")))
                 (plist-get folder :folders)))))
 
-(defun overleaf-workspace--fetch-tree (url project-id callback &optional errback)
-  "Fetch the folder tree of PROJECT-ID on URL and call CALLBACK with it.
-The tree is the project's root folder as sent in joinProjectResponse.
-ERRBACK is called with a description if that fails."
+(cl-defstruct (overleaf-workspace--session (:copier nil))
+  "A websocket joined to an Overleaf project."
+  socket
+  (handler nil :documentation "Called with each later Socket.IO message.")
+  (closed nil :documentation "Called once the socket closes."))
+
+(defun overleaf-workspace--open (url project-id on-joined errback)
+  "Join PROJECT-ID on URL over a new websocket.
+Call ON-JOINED with an `overleaf-workspace--session' and the project's
+root folder as sent in joinProjectResponse, or ERRBACK with a
+description if that fails.  ON-JOINED closes the session's socket."
   (let* ((overleaf-url url)
          (cookies (overleaf--get-cookies))
          (base (overleaf--url))
-         (errback (or errback (lambda (why) (message "Overleaf: %s" why))))
-         (done nil)
+         (session (make-overleaf-workspace--session))
+         (joined nil)
+         (failed nil)
          (fail (lambda (why)
-                 (unless done
-                   (setq done t)
+                 (unless (or joined failed)
+                   (setq failed t)
                    (funcall errback why))))
          (headers `(("Cookie" . ,cookies) ("Origin" . ,base))))
     ;; As `overleaf--start-connection' does: on overleaf.com the handshake
@@ -165,8 +174,8 @@ ERRBACK is called with a description if that fails."
                 :as 'string :headers headers :connect-timeout 10 :timeout 20
                 :then
                 (lambda (handshake)
-                  (let ((ws-id (car (string-split handshake ":"))) (ws nil))
-                    (setq ws
+                  (let ((ws-id (car (string-split handshake ":"))))
+                    (setf (overleaf-workspace--session-socket session)
                           (websocket-open
                            (replace-regexp-in-string
                             "\\`http" "ws"
@@ -175,30 +184,58 @@ ERRBACK is called with a description if that fails."
                            :custom-header-alist headers
                            :on-message
                            (lambda (socket frame)
-                             (let ((text (websocket-frame-text frame)))
-                               (when (string-match "\\`5:::\\({.*\\)\\'" text)
-                                 (let* ((message (json-parse-string (match-string 1 text)
-                                                                    :object-type 'plist
-                                                                    :array-type 'list))
-                                        (name (plist-get message :name))
-                                        (args (car (plist-get message :args))))
-                                   (cond
-                                    ((equal name "joinProjectResponse")
-                                     (unless done
-                                       (setq done t)
-                                       (websocket-close socket)
-                                       (funcall callback
-                                                (car (plist-get (plist-get args :project) :rootFolder)))))
-                                    ((equal name "connectionRejected")
-                                     (websocket-close socket)
-                                     (funcall fail (format "connection rejected: %S" args))))))))
-                           :on-close (lambda (_) (funcall fail "connection closed"))))
-                    (run-with-timer 30 nil (lambda ()
-                                             (when (and (not done) (websocket-openp ws))
-                                               (websocket-close ws))
-                                             (funcall fail "timed out")))))
+                             (overleaf-workspace--session-message
+                              session socket (websocket-frame-text frame)
+                              (lambda (tree)
+                                (unless (or joined failed)
+                                  (setq joined t)
+                                  (funcall on-joined session tree)))
+                              fail))
+                           :on-close
+                           (lambda (_)
+                             (if-let* ((closed (and joined (overleaf-workspace--session-closed session))))
+                                 (progn (setf (overleaf-workspace--session-closed session) nil)
+                                        (funcall closed))
+                               (funcall fail "connection closed")))))
+                    (run-with-timer 30 nil
+                                    (lambda ()
+                                      (unless (or joined failed)
+                                        (funcall fail "timed out")
+                                        (websocket-close (overleaf-workspace--session-socket session)))))))
                 :else (lambda (err) (funcall fail (overleaf-workspace--http-failure "handshake" err)))))
          :else (lambda (err) (funcall fail (overleaf-workspace--http-failure "socket.io.js" err))))))
+
+(defun overleaf-workspace--session-message (session socket text on-joined fail)
+  "Handle the Socket.IO message TEXT received by SESSION on SOCKET.
+The project's root folder goes to ON-JOINED, a rejection to FAIL, and
+any other message to the session's handler."
+  (cond
+   ((equal text "2::") (websocket-send-text socket "2::"))
+   ((string-match "\\`5:::\\({.*\\)\\'" text)
+    (let* ((message (json-parse-string (match-string 1 text) :object-type 'plist :array-type 'list))
+           (name (plist-get message :name))
+           (args (car (plist-get message :args))))
+      (cond
+       ((equal name "joinProjectResponse")
+        (funcall on-joined (car (plist-get (plist-get args :project) :rootFolder))))
+       ((equal name "connectionRejected")
+        (funcall fail (format "connection rejected: %S" args))
+        (websocket-close socket))
+       ((overleaf-workspace--session-handler session)
+        (funcall (overleaf-workspace--session-handler session) text)))))
+   ((overleaf-workspace--session-handler session)
+    (funcall (overleaf-workspace--session-handler session) text))))
+
+(defun overleaf-workspace--fetch-tree (url project-id callback &optional errback)
+  "Fetch the folder tree of PROJECT-ID on URL and call CALLBACK with it.
+The tree is the project's root folder as sent in joinProjectResponse.
+ERRBACK is called with a description if that fails."
+  (overleaf-workspace--open
+   url project-id
+   (lambda (session tree)
+     (websocket-close (overleaf-workspace--session-socket session))
+     (funcall callback tree))
+   (or errback (lambda (why) (message "Overleaf: %s" why)))))
 
 (defun overleaf-workspace--http-failure (what err)
   "Describe the failed request WHAT with the plz error ERR."
@@ -549,13 +586,177 @@ merge the local version.  For binary files, choose which version to keep."
                   (if (overleaf-workspace--unresolved-p merged)
                       (message "Overleaf: %s still has unresolved differences; resolve it again" path)
                     (overleaf-workspace--finish-resolve root path merged)
-                    (message "Overleaf: resolved %s" path)))))
+                    (if (overleaf-workspace--live-buffer root path)
+                        (message "Overleaf: resolved %s" path)
+                      (message "Overleaf: resolved %s; `overleaf-workspace-push' sends it" path))))))
              (startup (list (lambda () (setq-local ediff-quit-merge-hook (list finish))))))
         (when (buffer-modified-p local)
           (user-error "Save %s before resolving it" path))
         (if base-buffer
             (ediff-merge-buffers-with-ancestor local remote-buffer base-buffer startup)
           (ediff-merge-buffers local remote-buffer startup))))))
+
+;;;; Pushing
+
+(defun overleaf-workspace--server-text (text)
+  "Return TEXT as Overleaf stores it.
+Carriage returns become newlines, and characters outside the BMP two
+U+FFFD each."
+  (with-temp-buffer
+    (insert text)
+    (overleaf--replace-astral (point-min) (overleaf--normalize-newlines (point-min) (point-max)))
+    (buffer-string)))
+
+(defun overleaf-workspace--push-candidates (root)
+  "Return the documents of ROOT changed only locally, as (PATH ID LOCAL).
+Documents edited live, with unsaved changes or with a server version
+waiting to be resolved are left out."
+  (let ((conflicts (overleaf-workspace--conflicts root)))
+    (delq nil
+          (mapcar
+           (lambda (entity)
+             (let* ((path (car entity))
+                    (file (expand-file-name path root))
+                    (visiting (find-buffer-visiting file))
+                    (local nil))
+               (when (and (eq (plist-get (cdr entity) :type) 'doc)
+                          (not (member path conflicts))
+                          (not (and visiting (buffer-modified-p visiting)))
+                          (not (overleaf-workspace--live-buffer root path))
+                          (setq local (overleaf-workspace--read-file file nil))
+                          (not (equal local (overleaf-workspace--read-file
+                                             (overleaf-workspace--base-file root path) nil))))
+                 (list path (plist-get (cdr entity) :id) local))))
+           (plist-get (overleaf-workspace--read root) :entities)))))
+
+(defun overleaf-workspace--push-step (doc socket text base message)
+  "React to MESSAGE while pushing DOC, a (PATH ID LOCAL) list, over SOCKET.
+TEXT is the local text to send and BASE the last synced one.  Return
+the outcome, or nil while the update is waiting for its acknowledgment."
+  (let ((id (nth 1 doc)))
+    (if-let* ((joined (overleaf--parse-join-doc message)))
+        (let ((server (and (plist-get joined :lines)
+                           (overleaf--decode-utf8 (string-join (plist-get joined :lines) "\n"))))
+              (version (plist-get joined :version)))
+          (cond
+           ((plist-get joined :error)
+            (list :failed (format "could not open it: %s"
+                                  (or (plist-get (plist-get joined :error) :message)
+                                      (plist-get joined :error)))))
+           ((equal server text) :synced)
+           ((not (equal server base)) '(:failed "changed on Overleaf; pull first"))
+           (t
+            (let ((ops (or (overleaf--diff-ops server text) (error "Could not compute the changes"))))
+              (websocket-send-text
+               socket
+               (format "5:2+::{\"name\":\"applyOtUpdate\",\"args\":[\"%s\",{\"doc\":\"%s\",\"op\":%s,\"v\":%d,\"lastV\":%d,\"hash\":\"%s\"}]}"
+                       id id (json-encode (apply #'vector (overleaf--ops-to-utf16 ops text)))
+                       version (1- version) (overleaf--hash text)))
+              nil))))
+      ;; The acknowledgment carries arguments only for an error.
+      (when (string-match "\\`6:::2\\(?:\\+\\(.*\\)\\)?\\'" message)
+        (let ((err (and (match-string 1 message)
+                        (car (json-parse-string (match-string 1 message) :object-type 'plist
+                                                :array-type 'list :null-object nil)))))
+          (if err
+              (list :failed (format "%s" (or (plist-get err :message) err)))
+            :pushed))))))
+
+(defun overleaf-workspace--push-doc (session root doc report done)
+  "Send the local changes of DOC, a (PATH ID LOCAL) list, over SESSION.
+ROOT is the workspace.  Call REPORT with the path and the outcome, then
+DONE."
+  (pcase-let* ((`(,path ,id ,local) doc)
+               (socket (overleaf-workspace--session-socket session))
+               (text (overleaf-workspace--server-text local))
+               (base (overleaf-workspace--read-file (overleaf-workspace--base-file root path) nil))
+               (finished nil)
+               (timer nil)
+               (finish
+                (lambda (what)
+                  (unless finished
+                    (setq finished t)
+                    (when timer (cancel-timer timer))
+                    (setf (overleaf-workspace--session-handler session) nil
+                          (overleaf-workspace--session-closed session) nil)
+                    (funcall report path
+                             (condition-case err
+                                 (progn
+                                   (when (memq what '(:pushed :synced))
+                                     (overleaf-workspace--write-file
+                                      (overleaf-workspace--base-file root path) text nil)
+                                     (unless (equal text local)
+                                       (overleaf-workspace--write-file (expand-file-name path root) text nil)))
+                                   what)
+                               (error (list :failed (error-message-string err)))))
+                    (funcall done)))))
+    (if (not (websocket-openp socket))
+        (funcall finish '(:failed "connection closed"))
+      (setf (overleaf-workspace--session-handler session)
+            (lambda (message)
+              (when-let* ((what (condition-case err
+                                    (overleaf-workspace--push-step doc socket text base message)
+                                  (error (list :failed (error-message-string err))))))
+                (funcall finish what)))
+            (overleaf-workspace--session-closed session)
+            (lambda () (funcall finish '(:failed "connection closed"))))
+      (setq timer (run-with-timer 30 nil (lambda ()
+                                           (funcall finish '(:failed "timed out"))
+                                           (websocket-close socket))))
+      (websocket-send-text
+       socket (format "5:1+::{\"name\":\"joinDoc\",\"args\":[\"%s\",{\"encodeRanges\":true}]}" id)))))
+
+(defun overleaf-workspace--push-summary (results)
+  "Describe the push RESULTS, an alist of (PATH . WHAT)."
+  (let ((failed (seq-filter (lambda (r) (eq (car-safe (cdr r)) :failed)) results))
+        (synced (seq-count (lambda (r) (eq (cdr r) :synced)) results)))
+    (string-join
+     (delq nil
+           (list (format "%d pushed" (seq-count (lambda (r) (eq (cdr r) :pushed)) results))
+                 (and (> synced 0) (format "%d already on Overleaf" synced))
+                 (and failed
+                      (format "not pushed: %s"
+                              (mapconcat (lambda (r) (format "%s (%s)" (car r) (nth 2 r)))
+                                         failed ", ")))))
+     ", ")))
+
+;;;###autoload
+(defun overleaf-workspace-push (&optional root callback)
+  "Send the documents changed only locally in the workspace ROOT to Overleaf.
+That covers resolved conflicts and edits made while the documents were
+closed.  A document that also changed on Overleaf since the last pull
+is left alone; pull first.  Binary files are not pushed.  CALLBACK is
+called with the results, an alist of (PATH . WHAT)."
+  (interactive)
+  (let* ((root (or root (overleaf-workspace-root) (user-error "Not in an Overleaf workspace")))
+         (docs (overleaf-workspace--push-candidates root))
+         (meta (overleaf-workspace--read root)))
+    (cond
+     ((null docs)
+      (message "Overleaf: no local changes to push in %s" (abbreviate-file-name root))
+      (when callback (funcall callback nil)))
+     ((and (called-interactively-p 'any)
+           (not (y-or-n-p (format "Push %s to Overleaf? " (mapconcat #'car docs ", ")))))
+      (message "Overleaf: push cancelled"))
+     (t
+      (let ((results nil))
+        (overleaf-workspace--open
+         (plist-get meta :url) (plist-get meta :project-id)
+         (lambda (session _tree)
+           (overleaf-workspace--each
+            docs
+            (lambda (doc next)
+              (overleaf-workspace--push-doc session root doc
+                                            (lambda (path what) (push (cons path what) results))
+                                            next))
+            (lambda ()
+              (websocket-close (overleaf-workspace--session-socket session))
+              (overleaf-workspace--refresh root)
+              (message "Overleaf: pushed %s: %s" (abbreviate-file-name root)
+                       (overleaf-workspace--push-summary results))
+              (when callback (funcall callback results)))))
+         (lambda (why)
+           (message "Overleaf: could not push %s: %s" (abbreviate-file-name root) why))))))))
 
 ;;;; Uploading
 
@@ -786,7 +987,7 @@ ignored, the latter for local files excluded by .gitignore or
 
 (defconst overleaf-workspace--status-hints
   '(("File" ("RET" . "visit") ("d" . "diff") ("U" . "upload") ("r" . "resolve"))
-    ("Workspace" ("F" . "pull") ("g" . "refresh") ("i" . "show ignored")
+    ("Workspace" ("F" . "pull") ("P" . "push") ("g" . "refresh") ("i" . "show ignored")
      ("?" . "menu") ("m" . "all Overleaf commands")))
   "The keys the status buffer lists below the files, by group.")
 
@@ -884,6 +1085,7 @@ one otherwise."
      :inapt-if-not (lambda () (eq (overleaf-workspace--state-at-point) 'conflict)))]
    ["Workspace"
     ("F" "Pull" overleaf-workspace-status-pull)
+    ("P" "Push local changes" overleaf-workspace-push)
     ("g" "Refresh" revert-buffer)
     ("i" overleaf-workspace-status-toggle-ignored
      :description (lambda () (if overleaf-workspace-status-show-ignored
@@ -904,6 +1106,7 @@ one otherwise."
   "v" #'overleaf-workspace-status-visit
   "d" #'overleaf-workspace-diff
   "F" #'overleaf-workspace-status-pull
+  "P" #'overleaf-workspace-push
   "U" #'overleaf-workspace-status-upload
   "i" #'overleaf-workspace-status-toggle-ignored
   "r" #'overleaf-workspace-resolve

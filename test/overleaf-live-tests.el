@@ -393,5 +393,53 @@ Fail on warnings, conflicts or prompts, and restore the document after."
                          ("Origin" . ,(overleaf--url))))))
         (delete-directory root t)))))
 
+(ert-deftest oe-live-workspace-push ()
+  (require 'overleaf-workspace)
+  (oe-live-session (a)
+    (let* ((root (file-name-as-directory (make-temp-file "oe-live-ws" t)))
+           (main (expand-file-name "main.tex" root))
+           (done nil)
+           (results nil)
+           (pull-now (lambda ()
+                   (setq done nil)
+                   (overleaf-workspace-pull root (lambda (r) (setq done r)))
+                   (oe-live-wait (lambda () done) 60 'pull)))
+           (push-now (lambda ()
+                   (setq done nil)
+                   (overleaf-workspace-push root (lambda (r) (setq results r done t)))
+                   (oe-live-wait (lambda () done) 60 'push)
+                   results)))
+      (unwind-protect
+          (progn
+            (overleaf-workspace--write root (list :url (oe-live-env "OVERLEAF_TEST_URL")
+                                                  :project-id (oe-live-env "OVERLEAF_TEST_PROJECT")
+                                                  :entities nil))
+            (funcall pull-now)
+            ;; An edit to the closed file reaches the live client.
+            (overleaf-workspace--write-file
+             main (concat (overleaf-workspace--read-file main nil) "\n% pushed 𝑠") nil)
+            (should (equal (funcall push-now) '(("main.tex" . :pushed))))
+            (oe-live-settle (list a))
+            (should (string-suffix-p "\n% pushed ��" (oe-live-text a)))
+            (should (equal (oe-live-text a) (overleaf-workspace--read-file main nil)))
+            (should-not (funcall push-now))
+            ;; Changed on both sides: refused until pulled.
+            (with-current-buffer a
+              (goto-char (point-min))
+              (insert "% remote edit\n"))
+            (oe-live-settle (list a))
+            (overleaf-workspace--write-file
+             main (concat (overleaf-workspace--read-file main nil) "\n% local edit") nil)
+            (should (equal (funcall push-now) '(("main.tex" :failed "changed on Overleaf; pull first"))))
+            (oe-live-settle (list a))
+            (should-not (string-match-p "% local edit" (oe-live-text a)))
+            (funcall pull-now)
+            (should (equal (funcall push-now) '(("main.tex" . :pushed))))
+            (oe-live-settle (list a))
+            (should (string-prefix-p "% remote edit\n" (oe-live-text a)))
+            (should (string-suffix-p "\n% local edit" (oe-live-text a)))
+            (should (equal (oe-live-text a) (overleaf-workspace--read-file main nil))))
+        (delete-directory root t)))))
+
 (provide 'overleaf-live-tests)
 ;;; overleaf-live-tests.el ends here

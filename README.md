@@ -246,10 +246,13 @@ binary files, in a local directory:
   is connected, its other files are pulled every
   `overleaf-workspace-pull-interval` seconds.
 - `overleaf-workspace-pull` does the same on demand. Files changed only on
-  Overleaf are updated, files changed only locally are kept (they are merged
-  into Overleaf when you open them), and changes on both sides are merged.
-  When they overlap, the local file stays untouched and
+  Overleaf are updated, files changed only locally are kept, and changes on
+  both sides are merged. When they overlap, the local file stays untouched and
   `overleaf-workspace-resolve` merges it with ediff.
+- `overleaf-workspace-push` sends documents changed only locally, such as
+  resolved conflicts or edits made while they were closed, to Overleaf. A
+  document that also changed on Overleaf since the last pull is skipped until
+  you pull. Opening a changed document sends its changes as well.
 - `overleaf-workspace-upload` adds a local file to the project at the same
   path, creating folders as needed; text files become live documents.
 
@@ -260,14 +263,14 @@ in one, otherwise its own `.gitignore` files) or by
 `overleaf-workspace-ignored-files` (build artifacts like `.aux` and `.log` by
 default) are hidden; `i` shows them, and they can be uploaded like any other
 file. In that buffer, `RET` visits a file, `d` shows how it differs from the
-server's version, `U` uploads it, `r` resolves it, `F` pulls, `g` refreshes,
+server's version, `U` uploads it, `r` resolves it, `F` pulls, `P` pushes, `g` refreshes,
 `?` or `h` opens a menu of these commands for the file at point, and `m` the
 menu with all Overleaf commands. The keys are also listed below the files. The mode line of workspace documents shows `↻` while pulling
 and `!N` when N files need resolving.
 
 Syncing is conservative: only files present in the project are synced,
 nothing is ever deleted, and new local files reach Overleaf only through
-`overleaf-workspace-upload`. The workspace keeps its state in a `.overleaf`
+`overleaf-workspace-upload`. Changed binary files are not pushed. The workspace keeps its state in a `.overleaf`
 directory at its root; add it to `.gitignore` if the project is under version
 control. Merging needs `diff3` (GNU diffutils).
 

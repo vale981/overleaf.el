@@ -3159,7 +3159,8 @@ Each is called without arguments and returns a string or nil.")
   [:description overleaf--dispatch-workspace-status
    [("C" "Clone a project" overleaf-workspace-clone)
     ("S" "Status" overleaf-workspace-status :inapt-if-not overleaf--in-workspace-p)
-    ("F" "Pull" overleaf-workspace-pull :inapt-if-not overleaf--in-workspace-p)]
+    ("F" "Pull" overleaf-workspace-pull :inapt-if-not overleaf--in-workspace-p)
+    ("P" "Push local changes" overleaf-workspace-push :inapt-if-not overleaf--in-workspace-p)]
    [("U" "Upload a file" overleaf-workspace-upload :inapt-if-not overleaf--in-workspace-p)
     ("R" "Resolve a conflict" overleaf-workspace-resolve
      :inapt-if-not (lambda () (and (overleaf--in-workspace-p)
