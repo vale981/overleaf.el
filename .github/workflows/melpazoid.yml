@@ -11,9 +11,12 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@v6
       with: { python-version: '3.10' }
+    # melpazoid evaluates the recipe with the runner's Emacs.
+    - uses: purcell/setup-emacs@master
+      with: { version: '29.4' }
     - name: Install
       run: |
-        sudo apt-get install emacs && emacs --version
+        emacs --version
         git clone https://github.com/riscy/melpazoid.git ~/melpazoid
     - name: Run
       env:
