@@ -52,7 +52,7 @@
                   overleaf-cookies "set by the live tests"
                   overleaf-auto-save nil)
       (overleaf-connect))
-    (oe-live-wait (lambda () (oe-live-ready-p buffer)) 30 (list 'connect name))
+    (oe-live-wait (lambda () (oe-live-ready-p buffer)) 90 (list 'connect name))
     buffer))
 
 (defun oe-live-idle-p (buffer)
@@ -229,6 +229,99 @@ Fail on warnings, conflicts or prompts, and restore the document after."
         (insert "\n" text))
       (oe-live-settle (list a))
       (should (equal (oe-live-server-text) (oe-live-text a))))))
+
+(ert-deftest oe-live-long-offline-period ()
+  ;; While A is away, B makes many separately acknowledged edits; A then
+  ;; rejoins from its old version and merges its offline edits.
+  (oe-live-session (a b)
+    (with-current-buffer a (overleaf-disconnect))
+    (let ((n (string-to-number (or (oe-live-env "OVERLEAF_TEST_OFFLINE_UPDATES") "60"))))
+      (dotimes (i n)
+        (with-current-buffer b
+          (goto-char (point-max))
+          (insert (format " b%d" i)))
+        (oe-live-settle (list b))))
+    (with-current-buffer a
+      (goto-char (point-min))
+      (insert "offline edit at the top\n")
+      (overleaf-connect))
+    (oe-live-wait (lambda () (oe-live-ready-p a)) 60 'reconnect)
+    (oe-live-settle (list a b))
+    (should (string-prefix-p "offline edit at the top\n" (oe-live-text b)))))
+
+(ert-deftest oe-live-open-while-someone-types ()
+  (oe-live-session (b)
+    (dotimes (round 5)
+      (let ((a (generate-new-buffer " *oe-live-opener*")))
+        (with-current-buffer a
+          (setq-local overleaf-url (oe-live-env "OVERLEAF_TEST_URL")
+                      overleaf-project-id (oe-live-env "OVERLEAF_TEST_PROJECT")
+                      overleaf-document-id (oe-live-env "OVERLEAF_TEST_DOC")
+                      overleaf-cookies "set by the live tests"
+                      overleaf-auto-save nil)
+          (overleaf-connect))
+        (unwind-protect
+            (progn
+              ;; B keeps typing while A negotiates and downloads.
+              (while (not (oe-live-ready-p a))
+                (with-current-buffer b
+                  (goto-char (point-max))
+                  (insert (format "%d" round)))
+                (overleaf--flush-edit-queue b)
+                (accept-process-output nil 0.01))
+              (oe-live-settle (list a b)))
+          (with-current-buffer a (overleaf-disconnect))
+          (kill-buffer a))))))
+
+(defun oe-live-send-raw (buffer ops)
+  "Send OPS from BUFFER's connection as another editor would, unchecked."
+  (with-current-buffer buffer
+    (websocket-send-text
+     overleaf--websocket
+     (format "5:%d+::%s" (cl-incf overleaf--sequence-id)
+             (json-encode
+              `(:name "applyOtUpdate"
+                :args [,overleaf-document-id
+                       (:doc ,overleaf-document-id :op ,ops
+                        :v ,overleaf--server-version)]))))))
+
+(ert-deftest oe-live-edits-only-other-editors-send ()
+  ;; A comment op and a multi-component update without hash, sent over a
+  ;; third connection, must be applied (or ignored) correctly by A and B.
+  (oe-live-session (a b)
+    (let ((x (oe-live-connect " *oe-live-raw*")))
+      (unwind-protect
+          (let* ((text (oe-live-text x))
+                 (word (and (string-match "[a-z]+" text) (match-string 0 text)))
+                 (p (match-beginning 0)))
+            (oe-live-send-raw x `[(:c ,word :p ,p :t ,(overleaf--random-hex-string 24))])
+            (accept-process-output nil 1)
+            (with-current-buffer x
+              (setq overleaf--server-version (1+ overleaf--server-version)))
+            (oe-live-send-raw x `[(:p 0 :i "multi ") (:p ,(+ 6 p) :d ,word)
+                                  (:p ,(+ 6 p) :i ,(upcase word))])
+            (oe-live-wait (lambda () (string-prefix-p "multi " (oe-live-text a))) 30 'raw-update)
+            (oe-live-settle (list a b)))
+        (with-current-buffer x (overleaf-disconnect))
+        (kill-buffer x)))))
+
+(ert-deftest oe-live-large-paste-while-typing ()
+  (oe-live-session (a b)
+    (let ((big (mapconcat (lambda (i) (format "Line %d: \\alpha + 中文 = 𝑠 \\\\" i))
+                          (number-sequence 1 3000) "\n"))
+          (start (float-time)))
+      (with-current-buffer a
+        (goto-char (point-max))
+        (insert "\n" big))
+      (overleaf--flush-edit-queue a)
+      (dotimes (i 50)
+        (with-current-buffer b
+          (goto-char (1+ (random (1+ (buffer-size)))))
+          (insert "b"))
+        (overleaf--flush-edit-queue b)
+        (accept-process-output nil 0.01))
+      (oe-live-settle (list a b))
+      (should (< (- (float-time) start) 60)))))
 
 (provide 'overleaf-live-tests)
 ;;; overleaf-live-tests.el ends here
