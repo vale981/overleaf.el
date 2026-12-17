@@ -23,6 +23,8 @@ jobs:
     # cached layers.
     - name: Build melpazoid's image
       run: |
+        # The inputs melpazoid.py normally writes before building.
+        mkdir -p ~/melpazoid/pkg
         touch ~/melpazoid/_requirements.el ~/melpazoid/_native_deps
         make -C ~/melpazoid image DOCKER_OUTPUT=--progress=plain
     - name: Run
