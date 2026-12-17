@@ -647,12 +647,37 @@ binary files.  Missing folders are created."
              (overleaf--update-modeline))
             ((and (derived-mode-p 'overleaf-workspace-status-mode)
                   (equal default-directory root))
-             (overleaf-workspace--status-refresh)
-             (tabulated-list-print t))))))
+             (overleaf-workspace--status-redisplay))))))
+
+(defvar overleaf-workspace--scratch-git-dir nil
+  "An empty repository for reading the .gitignore files outside of git.")
+
+(defun overleaf-workspace--git-ignored (root paths)
+  "Return those of PATHS, relative to ROOT, that .gitignore rules exclude.
+Inside a git repository its rules apply, including parent directories
+and global excludes; elsewhere ROOT's own .gitignore files do."
+  (when (and paths (executable-find "git"))
+    (let* ((default-directory root)
+           (args (if (eql 0 (call-process "git" nil nil nil "rev-parse" "--is-inside-work-tree"))
+                     '("check-ignore" "--no-index" "--stdin" "-z")
+                   (unless (and overleaf-workspace--scratch-git-dir
+                                (file-directory-p overleaf-workspace--scratch-git-dir))
+                     (setq overleaf-workspace--scratch-git-dir (make-temp-file "overleaf-git" t))
+                     (call-process "git" nil nil nil "init" "-q" "--bare"
+                                   overleaf-workspace--scratch-git-dir))
+                   (list (concat "--git-dir=" overleaf-workspace--scratch-git-dir)
+                         (concat "--work-tree=" root)
+                         "check-ignore" "--no-index" "--stdin" "-z"))))
+      (with-temp-buffer
+        (insert (string-join paths "\0") "\0")
+        (apply #'call-process-region (point-min) (point-max) "git" t t nil args)
+        (split-string (buffer-string) "\0" t)))))
 
 (defun overleaf-workspace--file-states (root)
   "Return (PATH . STATE) for the files of the workspace ROOT.
-STATE is one of live, synced, modified, conflict, missing and local."
+STATE is one of live, synced, modified, conflict, missing, local and
+ignored, the latter for local files excluded by .gitignore or
+`overleaf-workspace-ignored-files'."
   (let* ((meta (overleaf-workspace--read root))
          (conflicts (overleaf-workspace--conflicts root))
          (entities (seq-remove (lambda (e) (eq (plist-get (cdr e) :type) 'folder))
@@ -676,22 +701,31 @@ STATE is one of live, synced, modified, conflict, missing and local."
            entities))
          (local-only
           (seq-remove
-           (lambda (path)
-             (or (assoc path entities)
-                 (seq-some (lambda (re) (string-match-p re path)) overleaf-workspace-ignored-files)))
+           (lambda (path) (assoc path entities))
            (mapcar (lambda (file) (file-relative-name file root))
                    (directory-files-recursively
-                    root "" nil (lambda (dir) (not (string-prefix-p "." (file-name-nondirectory dir)))))))))
-    (append states (mapcar (lambda (path) (cons path 'local)) local-only))))
+                    root "" nil (lambda (dir) (not (string-prefix-p "." (file-name-nondirectory dir))))))))
+         (ignored (append (overleaf-workspace--git-ignored root local-only)
+                          (seq-filter (lambda (path)
+                                        (seq-some (lambda (re) (string-match-p re path))
+                                                  overleaf-workspace-ignored-files))
+                                      local-only))))
+    (append states
+            (mapcar (lambda (path) (cons path (if (member path ignored) 'ignored 'local)))
+                    local-only))))
 
 (defconst overleaf-workspace--state-descriptions
   '((live . ("live" success)) (synced . ("synced" shadow))
     (modified . ("changed locally" warning)) (conflict . ("to resolve" error))
-    (missing . ("missing locally" warning)) (local . ("not uploaded" font-lock-comment-face)))
+    (missing . ("missing locally" warning)) (local . ("not uploaded" font-lock-comment-face))
+    (ignored . ("ignored" shadow)))
   "How the status buffer shows each file state.")
 
 (defvar-local overleaf-workspace--states nil
   "The (PATH . STATE) list shown in a status buffer.")
+
+(defvar-local overleaf-workspace-status-show-ignored nil
+  "Non-nil if the status buffer lists ignored local files too.")
 
 (defun overleaf-workspace--status-refresh ()
   "Recompute the entries of the status buffer."
@@ -699,12 +733,43 @@ STATE is one of live, synced, modified, conflict, missing and local."
         (sort (overleaf-workspace--file-states default-directory)
               (lambda (a b) (string< (car a) (car b)))))
   (setq tabulated-list-entries
-        (mapcar (lambda (state)
-                  (pcase-let ((`(,text ,face) (alist-get (cdr state) overleaf-workspace--state-descriptions)))
-                    (list (car state) (vector (propertize text 'face face) (car state)))))
-                overleaf-workspace--states))
+        (delq nil
+              (mapcar (lambda (state)
+                        (unless (and (eq (cdr state) 'ignored) (not overleaf-workspace-status-show-ignored))
+                          (pcase-let ((`(,text ,face)
+                                       (alist-get (cdr state) overleaf-workspace--state-descriptions)))
+                            (list (car state) (vector (propertize text 'face face) (car state))))))
+                      overleaf-workspace--states)))
   (setq header-line-format
         (concat " " (overleaf-workspace-status-line default-directory))))
+
+(defconst overleaf-workspace--status-hints
+  '(("File" ("RET" . "visit") ("d" . "diff") ("U" . "upload") ("r" . "resolve"))
+    ("Workspace" ("F" . "pull") ("g" . "refresh") ("i" . "show ignored")
+     ("?" . "menu") ("m" . "all Overleaf commands")))
+  "The keys the status buffer lists below the files, by group.")
+
+(defun overleaf-workspace--status-hints ()
+  "Describe the main keys of the status buffer, one line per group."
+  (mapconcat
+   (pcase-lambda (`(,group . ,keys))
+     (concat (propertize (format "%-11s" group) 'face 'bold)
+             (mapconcat (pcase-lambda (`(,key . ,what))
+                          (concat (propertize key 'face 'help-key-binding) " "
+                                  (if (and (equal key "i") overleaf-workspace-status-show-ignored)
+                                      "hide ignored"
+                                    what)))
+                        keys "   ")))
+   overleaf-workspace--status-hints "\n"))
+
+(defun overleaf-workspace--status-redisplay (&rest _)
+  "Recompute and redraw the status buffer, keeping point on its file."
+  (overleaf-workspace--status-refresh)
+  (tabulated-list-print t)
+  (let ((inhibit-read-only t))
+    (save-excursion
+      (goto-char (point-max))
+      (insert "\n" (overleaf-workspace--status-hints) "\n"))))
 
 (defun overleaf-workspace--path-at-point ()
   "The workspace path on the current line of the status buffer, if any."
@@ -741,10 +806,16 @@ one otherwise."
         (diff old (expand-file-name path root) nil 'no-async)
       (kill-buffer old))))
 
-(defun overleaf-workspace-status-upload ()
-  "Upload the file on the current line."
+(defun overleaf-workspace-status-toggle-ignored ()
+  "Show or hide the ignored local files."
   (interactive)
-  (unless (eq (overleaf-workspace--state-at-point) 'local)
+  (setq overleaf-workspace-status-show-ignored (not overleaf-workspace-status-show-ignored))
+  (overleaf-workspace--status-redisplay))
+
+(defun overleaf-workspace-status-upload ()
+  "Upload the file on the current line, even an ignored one."
+  (interactive)
+  (unless (memq (overleaf-workspace--state-at-point) '(local ignored))
     (user-error "Only files not yet in the project can be uploaded"))
   (overleaf-workspace-upload (expand-file-name (overleaf-workspace--path-at-point))))
 
@@ -767,12 +838,15 @@ one otherwise."
     ("d" "Diff with the server version" overleaf-workspace-diff
      :inapt-if-not (lambda () (memq (overleaf-workspace--state-at-point) '(modified conflict))))
     ("U" "Upload" overleaf-workspace-status-upload
-     :inapt-if-not (lambda () (eq (overleaf-workspace--state-at-point) 'local)))
+     :inapt-if-not (lambda () (memq (overleaf-workspace--state-at-point) '(local ignored))))
     ("r" "Resolve" overleaf-workspace-resolve
      :inapt-if-not (lambda () (eq (overleaf-workspace--state-at-point) 'conflict)))]
    ["Workspace"
     ("F" "Pull" overleaf-workspace-status-pull)
     ("g" "Refresh" revert-buffer)
+    ("i" overleaf-workspace-status-toggle-ignored
+     :description (lambda () (if overleaf-workspace-status-show-ignored
+                                 "Hide ignored files" "Show ignored files")))
     ("W" overleaf-workspace-mode
      :description (lambda () (format "Workspace mode (%s)"
                                      (if (bound-and-true-p overleaf-workspace-mode) "on" "off"))))
@@ -790,6 +864,7 @@ one otherwise."
   "d" #'overleaf-workspace-diff
   "F" #'overleaf-workspace-status-pull
   "U" #'overleaf-workspace-status-upload
+  "i" #'overleaf-workspace-status-toggle-ignored
   "r" #'overleaf-workspace-resolve
   "R" #'overleaf-workspace-resolve
   "?" #'overleaf-workspace-status-dispatch
@@ -801,7 +876,7 @@ one otherwise."
 \{overleaf-workspace-status-mode-map}"
   (setq tabulated-list-format [("State" 16 t) ("File" 60 t)]
         tabulated-list-padding 2)
-  (add-hook 'tabulated-list-revert-hook #'overleaf-workspace--status-refresh nil t)
+  (setq-local revert-buffer-function #'overleaf-workspace--status-redisplay)
   (tabulated-list-init-header))
 
 ;;;###autoload
@@ -813,8 +888,8 @@ one otherwise."
                           (format "*overleaf: %s*" (file-name-nondirectory (directory-file-name root))))
       (setq default-directory root)
       (overleaf-workspace-status-mode)
-      (overleaf-workspace--status-refresh)
-      (tabulated-list-print)
+      (overleaf-workspace--status-redisplay)
+      (goto-char (point-min))
       (pop-to-buffer (current-buffer)))))
 
 ;;;; Live editing

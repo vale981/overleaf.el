@@ -252,12 +252,15 @@ binary files, in a local directory:
   path, creating folders as needed; text files become live documents.
 
 `overleaf-workspace-status` lists every file of the workspace with its state:
-live, synced, changed locally, to resolve, missing locally, or not uploaded
-(build artifacts like `.aux` and `.log` files are left out; see
-`overleaf-workspace-ignored-files`). In that buffer, `RET` visits a file, `d`
-shows how it differs from the server's version, `U` uploads it, `r` resolves
-it, `F` pulls, `g` refreshes, `?` or `h` opens a menu of these commands for
-the file at point, and `m` the menu with all Overleaf commands. The mode line of workspace documents shows `↻` while pulling
+live, synced, changed locally, to resolve, missing locally, or not uploaded.
+Local files excluded by `.gitignore` (the repository's rules if the workspace is
+in one, otherwise its own `.gitignore` files) or by
+`overleaf-workspace-ignored-files` (build artifacts like `.aux` and `.log` by
+default) are hidden; `i` shows them, and they can be uploaded like any other
+file. In that buffer, `RET` visits a file, `d` shows how it differs from the
+server's version, `U` uploads it, `r` resolves it, `F` pulls, `g` refreshes,
+`?` or `h` opens a menu of these commands for the file at point, and `m` the
+menu with all Overleaf commands. The keys are also listed below the files. The mode line of workspace documents shows `↻` while pulling
 and `!N` when N files need resolving.
 
 Syncing is conservative: only files present in the project are synced,
