@@ -391,6 +391,24 @@ Replaying all of them is only safe when this matches the freshly
 rejoined server text, i.e.\\= nobody else changed the document while we
 were disconnected.")
 
+(defvar-local overleaf--server-version nil
+  "Server version of the text that in-flight and queued edits apply to.")
+
+(defvar-local overleaf--reconnect-version nil
+  "`overleaf--server-version' captured across a reconnect.
+The document is rejoined from this version, so the server sends the
+updates missed in between instead of only its current text.")
+
+(defvar-local overleaf--reconnect-source nil
+  "Public id of the previous connection.
+Missed updates from that id are our own in-flight edits.")
+
+(defvar-local overleaf--early-updates nil
+  "Remote updates received while joining the document, newest first.")
+
+(defvar-local overleaf--join-from-version nil
+  "The version the pending joinDoc request asked to catch up from.")
+
 (defvar-local overleaf--reconnect-inflight-count 0
   "How many of `overleaf--reconnect-pending-ops' were in flight.
 The server may have applied them even though the acknowledgment was
@@ -711,19 +729,51 @@ in BSD and GNU diff.  Widen both buffers for the duration of the merge."
                  expected-text))
     (error nil)))
 
+(defun overleaf--send-join-doc (ws &optional from-version)
+  "Join the document over WS, with the updates since FROM-VERSION if non-nil.
+The acknowledgment id 1 is never used by edits, whose ids start at 2."
+  (setq-local overleaf--join-from-version from-version)
+  (websocket-send-text
+   ws (format "5:1+::{\"name\":\"joinDoc\",\"args\":[\"%s\",%s{\"encodeRanges\":true}]}"
+              overleaf-document-id
+              (if from-version (format "%d," from-version) ""))))
+
+(defun overleaf--catch-up (updates server-text)
+  "Apply UPDATES missed while disconnected underneath the pending edits.
+Return non-nil if the buffer is then SERVER-TEXT plus the pending
+edits, which are left in `overleaf--edit-queue'."
+  (setq-local overleaf--doc-version (1- overleaf--reconnect-version))
+  (dolist (update updates)
+    (let ((version (plist-get update :v)))
+      (if (and overleaf--edits-in-flight
+               (equal (plist-get (plist-get update :meta) :source)
+                      overleaf--reconnect-source))
+          (overleaf--apply-changes nil version nil nil)
+        (overleaf--apply-changes (plist-get update :op) version
+                                 (plist-get update :lastV) nil t))))
+  ;; What is still unacknowledged never reached the server.
+  (setq overleaf--edit-queue
+        (append (cl-mapcan (lambda (u) (copy-sequence (overleaf--update-edits u)))
+                           overleaf--edits-in-flight)
+                overleaf--edit-queue)
+        overleaf--edits-in-flight nil)
+  (equal (ignore-errors
+           (overleaf--text-before-ops overleaf--edit-queue (overleaf--buffer-string)))
+         server-text))
+
 (defun overleaf--parse-join-doc (message)
-  "Return (LINES . VERSION) from the joinDoc acknowledgment MESSAGE, or nil.
-The acknowledgment's arguments are [error, lines, version, ops, ranges]."
-  (when-let* (((string-match "\\`6:::[0-9]+\\+" message))
+  "Parse the joinDoc acknowledgment MESSAGE.
+Its arguments are [error, lines, version, ops, ranges].  Return a plist
+with :lines, :version and :ops, or with :error; nil for other messages."
+  (when-let* (((string-match "\\`6:::1\\+" message))
               (args (ignore-errors
                       (json-parse-string (substring message (match-end 0))
-                                         :array-type 'list :null-object nil)))
-              ((consp args))
-              (lines (nth 1 args))
-              ((and (listp lines) (seq-every-p #'stringp lines)))
-              (version (nth 2 args))
-              ((integerp version)))
-    (cons lines version)))
+                                         :array-type 'list :object-type 'plist
+                                         :null-object nil))))
+    (let ((lines (nth 1 args)) (version (nth 2 args)))
+      (cond ((car args) (list :error (car args)))
+            ((and (listp lines) (seq-every-p #'stringp lines) (integerp version))
+             (list :lines lines :version version :ops (nth 3 args)))))))
 
 (defun overleaf--handle-initial-load (ws message)
   "Handle the initial document load message (ID 6)."
@@ -731,19 +781,33 @@ The acknowledgment's arguments are [error, lines, version, ops, ranges]."
     ;; Type 6 also carries ordinary acknowledgments; only the joinDoc
     ;; one carries document lines and a version.
     (when-let* ((joined (overleaf--parse-join-doc message))
-                (version (1- (cdr joined)))
+                ((or (not (plist-get joined :error))
+                     (progn
+                       (if overleaf--join-from-version
+                           ;; The server no longer has the missed updates.
+                           (overleaf--send-join-doc ws)
+                         (overleaf--warn "Could not join the document: %S"
+                                         (plist-get joined :error)))
+                       nil)))
+                (version (1- (plist-get joined :version)))
                 (overleaf--is-overleaf-change t))
       (progn
         (let ((hash (and (not (buffer-modified-p))
                          (save-restriction (widen) (buffer-hash)))))
           (setq-local buffer-read-only nil)
-          (let* ((server-text (overleaf--decode-utf8 (string-join (car joined) "\n")))
+          (let* ((server-text (overleaf--decode-utf8 (string-join (plist-get joined :lines) "\n")))
                  (local-text (save-restriction
                                (widen)
                                (buffer-substring-no-properties (point-min) (point-max))))
-                 ;; Pending edits whose replay onto SERVER-TEXT reproduces
-                 ;; LOCAL-TEXT; otherwise the backup and conflict path runs.
-                 (auto-replay (overleaf--reconnect-replay-ops server-text local-text))
+                 ;; Rebase pending edits over the updates we missed, like
+                 ;; any remote update; this needs no reload at all.
+                 (caught-up (and overleaf--join-from-version
+                                 (overleaf--catch-up (plist-get joined :ops) server-text)))
+                 ;; Otherwise replay pending edits whose replay onto
+                 ;; SERVER-TEXT reproduces LOCAL-TEXT, or fall back to the
+                 ;; backup and conflict path.
+                 (auto-replay (and (not caught-up)
+                                   (overleaf--reconnect-replay-ops server-text local-text)))
                  ;; A new download buffer has no local document to merge.
                  ;; An empty visited file or a reconnect can represent an
                  ;; intentional deletion, so those still need conflict checks.
@@ -751,7 +815,7 @@ The acknowledgment's arguments are [error, lines, version, ops, ranges]."
                                       (not buffer-file-name)
                                       (not overleaf--reconnect-base-text)
                                       (not overleaf--reconnect-pending-ops)))
-                 (needs-merge (not (or fresh-download auto-replay
+                 (needs-merge (not (or caught-up fresh-download auto-replay
                                        (string= local-text server-text)))))
             (when needs-merge
               ;; Back up unconditionally before the destructive reset below:
@@ -767,16 +831,18 @@ The acknowledgment's arguments are [error, lines, version, ops, ranges]."
             ;; reset rather than after, so that if AUTO-REPLAY below
             ;; re-records the user's own pending edits, that fresh,
             ;; position-accurate entry survives and stays undoable.
-            (setq buffer-undo-list nil)
             (overleaf--cancel-connection-attempt)
-            (setq overleaf--reconnect-delay 1
-                  overleaf--last-change-type nil
-                  overleaf--deletion-buffer ""
-                  overleaf--edit-queue nil
-                  overleaf--edits-in-flight nil
-                  overleaf--history nil
-                  overleaf--recent-updates nil)
-            (overleaf--reset-buffer-to server-text)
+            (setq overleaf--reconnect-delay 1)
+            (unless caught-up
+              (setq buffer-undo-list nil
+                    overleaf--last-change-type nil
+                    overleaf--deletion-buffer ""
+                    overleaf--edit-queue nil
+                    overleaf--edits-in-flight nil
+                    overleaf--history nil
+                    overleaf--recent-updates nil)
+              (overleaf--reset-buffer-to server-text))
+            (setq-local overleaf--buffer-before-edit-queue server-text)
             (cond
              (auto-replay
               (setq-local overleaf--edit-queue (overleaf--apply-changes-internal auto-replay :record-undo))
@@ -786,10 +852,19 @@ The acknowledgment's arguments are [error, lines, version, ops, ranges]."
                0 nil
                #'overleaf--resolve-conflicts
                (current-buffer) local-text)))
-            (setq-local overleaf--reconnect-pending-ops nil)
-            (setq-local overleaf--reconnect-base-text nil))
+            (setq-local overleaf--reconnect-pending-ops nil
+                        overleaf--reconnect-base-text nil
+                        overleaf--join-from-version nil))
 
           (overleaf--set-version version)
+          (setq-local overleaf--server-version (1+ version))
+          (let ((early (sort (nreverse overleaf--early-updates)
+                             (lambda (a b) (< (plist-get a :v) (plist-get b :v))))))
+            (setq-local overleaf--early-updates nil)
+            (dolist (update early)
+              (when (>= (plist-get update :v) overleaf--server-version)
+                (overleaf--apply-changes (plist-get update :op) (plist-get update :v)
+                                         (plist-get update :lastV) nil t))))
           (overleaf--push-to-history version)
           (when overleaf--edit-queue
             (overleaf--flush-edit-queue (current-buffer)))
@@ -828,8 +903,15 @@ The acknowledgment's arguments are [error, lines, version, ops, ranges]."
          (let ((id (car (plist-get message :args))))
            (overleaf--remove-cursor id)))
         ("connectionRejected"
-         (overleaf--warn "Connection error: %S" (plist-get message :args))
-         (overleaf-disconnect))
+         (if (equal (plist-get (car (plist-get message :args)) :code) "TooManyRequests")
+             ;; Rate limited, e.g. after many reconnects: back off and retry.
+             (progn
+               (overleaf--cancel-connection-attempt)
+               (overleaf--close-transport)
+               (setq buffer-read-only nil)
+               (overleaf--schedule-reconnect))
+           (overleaf--warn "Connection error: %S" (plist-get message :args))
+           (overleaf-disconnect)))
         ("otUpdateError"
          (overleaf--debug "-------- Update ERROR")
          (overleaf--warn "Update error %S" (car (plist-get message :args)))
@@ -867,7 +949,7 @@ The acknowledgment's arguments are [error, lines, version, ops, ranges]."
                      (setq overleaf--connection-timeout
                            (run-with-timer 30 nil #'overleaf--connection-failed
                                            (current-buffer) overleaf--connection-token)))
-                   (websocket-send-text ws (format "5:2+::{\"name\":\"joinDoc\",\"args\":[\"%s\",{\"encodeRanges\":true}]}" overleaf-document-id)))
+                   (overleaf--send-join-doc ws overleaf--reconnect-version))
                (overleaf--warn "Invalid document id %S" overleaf-document-id)
                (overleaf-disconnect)))))
         ("serverPing"
@@ -885,8 +967,19 @@ The acknowledgment's arguments are [error, lines, version, ops, ranges]."
                    (overleaf--is-overleaf-change t)
                    (edits (plist-get args :op)))
                (overleaf--debug "%S Got update with version %s->%s (buffer version %s) %S" (buffer-name) last-version version overleaf--doc-version message)
-               (overleaf--apply-changes edits version last-version hash
-                                       (plist-member args :op))))
+               (cond
+                ;; Not joined yet: the document is loading.  Keep remote
+                ;; updates; those newer than the snapshot apply afterwards.
+                ((< overleaf--doc-version -1)
+                 (when (plist-member args :op)
+                   (push args overleaf--early-updates)))
+                ;; Already part of the text, e.g. sent before the snapshot.
+                ((and (plist-member args :op) (integerp version)
+                      overleaf--server-version (< version overleaf--server-version))
+                 (overleaf--debug "Ignoring update %s already applied" version))
+                (t
+                 (overleaf--apply-changes edits version last-version hash
+                                          (plist-member args :op))))))
            (overleaf--send-position-update)))))))
 
 (defun overleaf--parse-message (ws message)
@@ -1279,6 +1372,7 @@ REMOTE-P distinguishes a remote empty operation from our own acknowledgment."
             (overleaf--push-to-recent-updates update)
             (overleaf--push-to-history version (overleaf--buffer-string))
             (overleaf--set-version version)
+            (setq-local overleaf--server-version (1+ version))
             ;; Edits made meanwhile were held back; send them now
             ;; rather than at the next idle period.
             (when (or overleaf--edit-queue overleaf--last-change-type)
@@ -1335,6 +1429,7 @@ REMOTE-P distinguishes a remote empty operation from our own acknowledgment."
                   (let ((applied (overleaf--apply-changes-internal edits)))
                     (setq saved-point (overleaf--transform-point saved-point applied))
                     (overleaf--set-version version)
+                    (setq-local overleaf--server-version (1+ version))
                     ;; Overleaf forwards the sender's hash unchanged even
                     ;; when its server rebases the operation.  Such a hash
                     ;; describes the sender's old branch, not this document.
@@ -2326,15 +2421,22 @@ the buffer, including edits made while waiting for a retry.  Paired with
 this to replay the edits automatically when it is safe to do so."
   ;; Include the edit still being coalesced (not yet in the queue).
   (overleaf-queue-pending-edit (current-buffer))
+  (setq-local overleaf--reconnect-version overleaf--server-version)
+  ;; A failed attempt has already cleared the id; keep the last real one.
+  (unless (string-empty-p overleaf--user-id)
+    (setq-local overleaf--reconnect-source overleaf--user-id))
   (let ((inflight (cl-mapcan (lambda (u) (copy-sequence (overleaf--update-edits u)))
                              overleaf--edits-in-flight)))
     (setq-local overleaf--reconnect-pending-ops
                 (append inflight (copy-sequence overleaf--edit-queue))
                 overleaf--reconnect-inflight-count (length inflight)
+                ;; Without pending edits there is no baseline, which also
+                ;; marks a first download as such.
                 overleaf--reconnect-base-text
-                (ignore-errors
-                  (overleaf--text-before-ops overleaf--reconnect-pending-ops
-                                             (overleaf--buffer-string))))))
+                (and overleaf--reconnect-pending-ops
+                     (ignore-errors
+                       (overleaf--text-before-ops overleaf--reconnect-pending-ops
+                                                  (overleaf--buffer-string)))))))
 
 (defun overleaf--reconnect-replay-ops (server-text local-text)
   "Return the captured edits that turn SERVER-TEXT into LOCAL-TEXT, or nil.
@@ -2382,7 +2484,8 @@ reached the server, so the edits to replay depend on SERVER-TEXT."
           ;; Edits are allowed while waiting for a retry.  Freeze only during
           ;; negotiation/download so the captured replay remains consistent.
           (setq buffer-read-only t
-                overleaf--doc-version -2)
+                overleaf--doc-version -2
+                overleaf--early-updates nil)
           (setq overleaf--connection-timeout
                 (run-with-timer 30 nil #'overleaf--connection-failed buffer token))
           (overleaf--connection-request

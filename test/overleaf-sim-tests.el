@@ -130,10 +130,10 @@
 
 ;;;; Server
 
-(cl-defstruct oe-sim-client buffer ws inbox (connected t))
+(cl-defstruct oe-sim-client buffer ws inbox (connected t) public-id)
 
 (cl-defstruct oe-sim-server
-  doc (version 0) history inbox clients errors conflicts)
+  doc (version 0) history sources inbox clients errors conflicts (connections 0))
 
 (defun oe-sim-op-to-u16 (op)
   (mapcar (lambda (c)
@@ -168,7 +168,13 @@ Nothing reaches a disconnected client."
          (tc (plist-get (plist-get update :meta) :tc))
          (op (oe-sim-op-to-u16 (plist-get update :op))))
     (condition-case err
-        (unless (member (plist-get msg :name) '("clientPong" "clientTracking.updatePosition"))
+        (cond
+         ((member (plist-get msg :name) '("clientPong" "clientTracking.updatePosition")))
+         ((equal (plist-get msg :name) "joinDoc")
+          (oe-sim-send sender (oe-sim-join-doc-response
+                               server (and (integerp (cadr (plist-get msg :args)))
+                                           (cadr (plist-get msg :args))))))
+         (t
           (unless (equal (plist-get msg :name) "applyOtUpdate")
             (error "Unexpected message %S" (plist-get msg :name)))
           (when (and tc (not (string-match-p "\\`[0-9a-f]*\\'" tc)))
@@ -188,6 +194,8 @@ Nothing reaches a disconnected client."
               (error "Invalid hash"))
             (setf (oe-sim-server-doc server) doc
                   (oe-sim-server-history server) (append (oe-sim-server-history server) (list op))
+                  (oe-sim-server-sources server)
+                  (append (oe-sim-server-sources server) (list (oe-sim-client-public-id sender)))
                   (oe-sim-server-version server) (1+ applied-at))
             (dolist (client (oe-sim-server-clients server))
               (if (eq client sender)
@@ -202,7 +210,7 @@ Nothing reaches a disconnected client."
                                                :args [(:doc "doc" :op ,(oe-sim-op-from-u16 op)
                                                        :v ,applied-at
                                                        :lastV ,(plist-get update :lastV)
-                                                       :hash ,(plist-get update :hash))]))))))))
+                                                       :hash ,(plist-get update :hash))])))))))))
       (error (push (list 'server (error-message-string err) wire) (oe-sim-server-errors server))))))
 
 ;;;; Clients
@@ -217,20 +225,29 @@ Nothing reaches a disconnected client."
   (let* ((ws (intern (format "oe-sim-ws-%d" n)))
          (buffer (generate-new-buffer (format " *oe-sim-%d*" n)))
          (client (make-oe-sim-client :buffer buffer :ws ws)))
+    (setf (oe-sim-server-clients server) (append (oe-sim-server-clients server) (list client)))
     (with-current-buffer buffer
-      (insert (oe-sim-from-u16 (oe-sim-server-doc server)))
       (setq-local overleaf--buffer buffer
                   overleaf-document-id "doc"
-                  overleaf--websocket ws
-                  overleaf--doc-version (1- (oe-sim-server-version server))
-                  overleaf--buffer-before-edit-queue (buffer-string)
                   overleaf--user-positions (make-hash-table :test #'equal)
                   overleaf-project-id "proj"
                   overleaf-track-changes track-changes)
       (buffer-enable-undo)
       (add-hook 'before-change-functions #'overleaf--before-change-function nil t)
       (add-hook 'after-change-functions #'overleaf--after-change-function nil t))
-    (puthash ws buffer overleaf--ws->buffer-table)
+    ;; Download the document like a first connection does; that must
+    ;; never look like a conflict.
+    (let ((conflicts (oe-sim-server-conflicts server)))
+      (oe-sim-reconnect server client)
+      (overleaf--on-message ws (pop (oe-sim-client-inbox client)))
+      (let ((request (car (last (oe-sim-server-inbox server)))))
+        (setf (oe-sim-server-inbox server) (butlast (oe-sim-server-inbox server)))
+        (oe-sim-server-process server (car request) (cdr request)))
+      (overleaf--on-message ws (car (last (oe-sim-client-inbox client))))
+      (setf (oe-sim-client-inbox client) (butlast (oe-sim-client-inbox client)))
+      (unless (eq conflicts (oe-sim-server-conflicts server))
+        (push (list 'first-download-conflict (buffer-name buffer))
+              (oe-sim-server-errors server))))
     client))
 
 (defun oe-sim-client-by-ws (server ws)
@@ -259,9 +276,10 @@ Nothing reaches a disconnected client."
                                              (encode-coding-string text 'utf-8) 'utf-8)))))))
                ((symbol-function 'overleaf-connect)
                 (lambda () (push (list 'reconnect (buffer-name)) (oe-sim-server-errors oe-sim--server))))
-               ((symbol-function 'overleaf--warn)
-                (lambda (&rest args)
-                  (push (list 'warn (apply #'format args)) (oe-sim-server-errors oe-sim--server)))))
+               ;; `overleaf--warn' is a macro around this.
+               ((symbol-function 'display-warning)
+                (lambda (_type message &rest _)
+                  (push (list 'warn message) (oe-sim-server-errors oe-sim--server)))))
        ,@body)))
 
 (defun oe-sim-cleanup (server)
@@ -301,14 +319,24 @@ Nothing reaches a disconnected client."
 
 ;;;; Connection loss, noise
 
-(defun oe-sim-join-doc-response (server)
-  "The joinDoc acknowledgment: lines as UTF-8 bytes, and the version."
-  (format "6:::1+[null,%s,%d,[],{}]"
-          (json-encode
-           (vconcat (mapcar (lambda (line)
-                              (decode-coding-string (encode-coding-string line 'utf-8) 'latin-1))
-                            (split-string (oe-sim-from-u16 (oe-sim-server-doc server)) "\n"))))
-          (oe-sim-server-version server)))
+(defun oe-sim-join-doc-response (server &optional from-version)
+  "The joinDoc acknowledgment: lines as UTF-8 bytes, the version, and the
+updates since FROM-VERSION.  Updates from before the simulation are gone,
+as old history is on a real server."
+  (if (and from-version (< from-version 3))
+      "6:::1+[{\"message\":\"missing ops\"}]"
+    (format "6:::1+[null,%s,%d,%s,{}]"
+            (json-encode
+             (vconcat (mapcar (lambda (line)
+                                (decode-coding-string (encode-coding-string line 'utf-8) 'latin-1))
+                              (split-string (oe-sim-from-u16 (oe-sim-server-doc server)) "\n"))))
+            (oe-sim-server-version server)
+            (json-encode
+             (vconcat
+              (when from-version
+                (cl-loop for v from from-version below (oe-sim-server-version server)
+                         collect `(:op ,(oe-sim-op-from-u16 (nth v (oe-sim-server-history server)))
+                                   :v ,v :meta (:source ,(nth v (oe-sim-server-sources server)))))))))))
 
 (defun oe-sim-disconnect (server client state)
   "Drop CLIENT's connection.  Its unprocessed messages are lost or processed."
@@ -324,17 +352,25 @@ Nothing reaches a disconnected client."
     (overleaf--on-close overleaf--websocket)))
 
 (defun oe-sim-reconnect (server client)
-  "Reconnect CLIENT the way `overleaf--start-connection' and joinDoc do."
-  (let ((ws (oe-sim-client-ws client)) (buffer (oe-sim-client-buffer client)))
+  "Reconnect CLIENT like `overleaf--start-connection' does.
+The server then announces the project with a new public id, upon which
+the client itself requests the document."
+  (let ((ws (oe-sim-client-ws client)) (buffer (oe-sim-client-buffer client))
+        (id (format "client-%d" (cl-incf (oe-sim-server-connections server)))))
     (with-current-buffer buffer
       (overleaf--capture-reconnect-state)
       (setq buffer-read-only t
             overleaf--doc-version -2
+            overleaf--early-updates nil
+            overleaf--user-id ""
             overleaf--websocket ws
             overleaf--user-positions (make-hash-table :test #'equal)))
     (puthash ws buffer overleaf--ws->buffer-table)
-    (setf (oe-sim-client-connected client) t)
-    (oe-sim-send client (oe-sim-join-doc-response server))))
+    (setf (oe-sim-client-connected client) t
+          (oe-sim-client-public-id client) id)
+    (oe-sim-send client (concat "5:::" (json-encode
+                                        `(:name "joinProjectResponse"
+                                          :args [(:publicId ,id :project (:name "sim"))]))))))
 
 (defun oe-sim-noise (client state)
   "Send CLIENT a message unrelated to its document's content."
@@ -439,12 +475,12 @@ backup counts as a failure."
          (server (make-oe-sim-server
                   :doc (oe-sim-u16 (or (plist-get args :doc) "Hello 𝑠 world\n中文\n"))
                   :version 3)))
-    (setf (oe-sim-server-history server) (make-list 3 nil))
+    (setf (oe-sim-server-history server) (make-list 3 nil)
+          (oe-sim-server-sources server) (make-list 3 nil))
     (unwind-protect
         (oe-sim-with-mocks server
-          (setf (oe-sim-server-clients server)
-                (cl-loop for n below (or (plist-get args :clients) 2)
-                         collect (oe-sim-make-client server n (plist-get args :track-changes))))
+          (dotimes (n (or (plist-get args :clients) 2))
+            (oe-sim-make-client server n (plist-get args :track-changes)))
           (dotimes (_ (or (plist-get args :steps) 40))
             (oe-sim-step server state))
           (oe-sim-settle server)
@@ -519,8 +555,10 @@ backup counts as a failure."
   ;; Alone, nothing can justify a conflict prompt after a reconnect.
   (oe-sim-check (number-sequence 1 80) :clients 1 :steps 60 :reconnect t :strict t))
 
-(ert-deftest oe-sim-reconnects-converge ()
-  (oe-sim-check (number-sequence 1 60) :clients 2 :steps 50 :reconnect t))
+(ert-deftest oe-sim-reconnects-merge-without-conflicts ()
+  ;; Rejoining from the last known version merges whatever others did
+  ;; meanwhile, so no reconnect may fall back to the conflict prompt.
+  (oe-sim-check (number-sequence 1 80) :clients 2 :steps 50 :reconnect t :strict t))
 
 (ert-deftest oe-sim-edge-documents-converge ()
   (oe-sim-check (number-sequence 1 30) :clients 2 :steps 40 :doc "")
@@ -528,7 +566,7 @@ backup counts as a failure."
 
 (ert-deftest oe-sim-everything-at-once ()
   (oe-sim-check (number-sequence 1 60) :clients 3 :steps 80
-                :undo t :narrow t :noise t :reconnect t :track-changes t))
+                :undo t :narrow t :noise t :reconnect t :track-changes t :strict t))
 
 (provide 'overleaf-sim-tests)
 ;;; overleaf-sim-tests.el ends here

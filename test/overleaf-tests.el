@@ -138,7 +138,7 @@
             (progn
               (cl-letf (((symbol-function 'run-with-timer) (lambda (&rest _) nil))
                         ((symbol-function 'run-with-idle-timer) (lambda (&rest _) nil)))
-                (overleaf--handle-initial-load nil "6:::2+[null,[\"server edits\"],1]"))
+                (overleaf--handle-initial-load nil "6:::1+[null,[\"server edits\"],1]"))
               (should (equal (buffer-string) "server edits"))
               (should (equal (with-temp-buffer
                                (insert-file-contents backup)
@@ -456,6 +456,131 @@
       (should (equal (buffer-string) "aLbcQ"))
       (should (equal overleaf--edit-queue '((:p 4 :i "Q")))))))
 
+(ert-deftest oe-first-download-after-capture-is-not-a-conflict ()
+  ;; `overleaf--start-connection' captures reconnect state on every
+  ;; attempt, including the very first one into an empty buffer.
+  (with-temp-buffer
+    (setq-local overleaf--buffer (current-buffer))
+    (overleaf--capture-reconnect-state)
+    (let ((conflict nil))
+      (cl-letf (((symbol-function 'run-with-timer) (lambda (&rest _) (setq conflict t)))
+                ((symbol-function 'overleaf--save-local-backup)
+                 (lambda (_) (setq conflict t) "backup")))
+        (overleaf--handle-initial-load nil "6:::1+[null,[\"server text\"],3,[],{}]"))
+      (should-not conflict)
+      (should (equal (buffer-string) "server text")))))
+
+(ert-deftest oe-remote-edit-before-first-flush-after-download ()
+  ;; The queue rewind must go back to the downloaded text, not to the
+  ;; buffer's state before the download.
+  (cl-letf (((symbol-function 'websocket-openp) (lambda (_) t))
+            ((symbol-function 'run-with-timer) #'ignore))
+    (with-temp-buffer
+      (setq-local overleaf--buffer (current-buffer))
+      (overleaf--capture-reconnect-state)
+      (overleaf--handle-initial-load nil "6:::1+[null,[\"abc\"],3,[],{}]")
+      (oe-hooks)
+      (goto-char (point-max))
+      (insert "L")
+      (let ((reconnected nil))
+        (cl-letf (((symbol-function 'overleaf-connect) (lambda () (setq reconnected t))))
+          (overleaf--apply-changes '((:p 0 :i "R")) 2 1 nil t))
+        (should-not reconnected)
+        (should (equal (buffer-string) "RabcL"))))))
+
+(defmacro oe-joined (text version &rest body)
+  "Run BODY in a buffer that joined TEXT at server VERSION."
+  (declare (indent 2))
+  `(cl-letf (((symbol-function 'websocket-openp) (lambda (_) t))
+             ((symbol-function 'run-with-timer) #'ignore)
+             ((symbol-function 'overleaf--send-position-update) #'ignore))
+     (with-temp-buffer
+       (setq-local overleaf--buffer (current-buffer) overleaf-document-id "doc")
+       (overleaf--capture-reconnect-state)
+       (setq-local overleaf--doc-version -2)
+       (overleaf--handle-initial-load
+        nil (format "6:::1+[null,%s,%d,[],{}]" (json-encode (vector ,text)) ,version))
+       (oe-hooks)
+       ,@body)))
+
+(defun oe-remote-update (op v)
+  (overleaf--handle-event
+   nil "5" (json-encode `(:name "otUpdateApplied" :args [(:doc "doc" :op ,op :v ,v :lastV ,(1- v))]))))
+
+(ert-deftest oe-update-while-joining-applies-after-load ()
+  ;; Broadcasts can arrive between the joinDoc request and its answer.
+  (cl-letf (((symbol-function 'run-with-timer) #'ignore)
+            ((symbol-function 'overleaf--send-position-update) #'ignore))
+    (with-temp-buffer
+      (setq-local overleaf--buffer (current-buffer) overleaf-document-id "doc"
+                  overleaf--doc-version -2 buffer-read-only t)
+      (oe-remote-update [(:p 0 :i "old")] 4)  ; already in the snapshot
+      (oe-remote-update [(:p 3 :i "!")] 5)    ; newer than the snapshot
+      (overleaf--handle-initial-load nil "6:::1+[null,[\"abc\"],5,[],{}]")
+      (should (equal (buffer-string) "abc!"))
+      (should (= overleaf--server-version 6)))))
+
+(ert-deftest oe-duplicate-update-is-ignored ()
+  (oe-joined "abc" 5
+    (oe-remote-update [(:p 0 :i "x")] 4)
+    (should (equal (buffer-string) "abc"))
+    (oe-remote-update [(:p 0 :i "x")] 5)
+    (should (equal (buffer-string) "xabc"))))
+
+(ert-deftest oe-rejoin-catches-up-under-pending-edits ()
+  ;; Offline: our "L" was in flight (and reached the server), "Q" queued.
+  ;; Meanwhile someone else inserted "R".  No reload, no conflict.
+  (oe-joined "abc" 5
+    (setq-local overleaf--user-id "old-connection")
+    (goto-char 2) (insert "L")
+    (overleaf-queue-pending-edit (current-buffer))
+    (setq-local overleaf--edits-in-flight
+                (list (make-overleaf--update :edits overleaf--edit-queue))
+                overleaf--edit-queue nil
+                overleaf--buffer-before-edit-queue (buffer-string)
+                overleaf--doc-version 5)
+    (goto-char (point-max)) (insert "Q")
+    (overleaf--capture-reconnect-state)
+    (setq-local overleaf--doc-version -2 buffer-read-only t overleaf--user-id "")
+    (let ((sent nil) (conflict nil))
+      (cl-letf (((symbol-function 'websocket-send-text) (lambda (_ text) (push text sent)))
+                ((symbol-function 'overleaf--save-local-backup) (lambda (_) (setq conflict t) "b")))
+        (overleaf--send-join-doc 'ws overleaf--reconnect-version)
+        (should (string-match-p "\"doc\",5,{" (car sent)))
+        (overleaf--handle-initial-load
+         nil (concat "6:::1+[null,[\"RaLbc\"],7,"
+                     "[{\"op\":[{\"p\":0,\"i\":\"R\"}],\"v\":5,\"meta\":{\"source\":\"other\"}},"
+                     "{\"op\":[{\"p\":2,\"i\":\"L\"}],\"v\":6,\"meta\":{\"source\":\"old-connection\"}}],{}]")))
+      (should-not conflict)
+      (should (equal (buffer-string) "RaLbcQ"))
+      (should (equal overleaf--edits-in-flight nil))
+      (should (equal overleaf--server-version 7)))))
+
+(ert-deftest oe-rejoin-falls-back-when-history-is-gone ()
+  (oe-joined "abc" 5
+    (goto-char (point-max)) (insert "Q")
+    (overleaf--capture-reconnect-state)
+    (setq-local overleaf--doc-version -2 buffer-read-only t)
+    (let ((sent nil))
+      (cl-letf (((symbol-function 'websocket-send-text) (lambda (_ text) (push text sent))))
+        (overleaf--send-join-doc 'ws overleaf--reconnect-version)
+        (overleaf--handle-initial-load 'ws "6:::1+[{\"message\":\"missing ops\"}]")
+        (should (= (length sent) 2))
+        (should (string-match-p "\"doc\",{" (car sent)))
+        (overleaf--handle-initial-load 'ws "6:::1+[null,[\"abc\"],9,[],{}]"))
+      (should (equal (buffer-string) "abcQ")))))
+
+(ert-deftest oe-rate-limited-join-retries-with-backoff ()
+  (oe-with-connection-test
+    (setq-local overleaf--websocket 'test-ws)
+    (puthash 'test-ws (current-buffer) overleaf--ws->buffer-table)
+    (overleaf--handle-event
+     'test-ws "5" (concat "{\"name\":\"connectionRejected\",\"args\":[{\"message\":"
+                          "\"rate-limit hit when joining project\",\"code\":\"TooManyRequests\"}]}"))
+    (should overleaf--reconnect-timer)
+    (should-not overleaf--websocket)
+    (should (equal overleaf--edit-queue '((:p 3 :i "L"))))))
+
 (provide 'overleaf-tests)
 ;;; overleaf-tests.el ends here
 
@@ -484,7 +609,7 @@
                    (lambda (_seconds _repeat fn &rest args)
                      (push (cons fn args) conflicts)))
                   ((symbol-function 'run-with-idle-timer) #'ignore))
-          (overleaf--parse-message nil "6:::2+[null,[\"server document\"],9]"))
+          (overleaf--parse-message nil "6:::1+[null,[\"server document\"],9]"))
         (should (equal (buffer-string) "server document"))
         (should (= overleaf--doc-version 8))
         (if (eq kind 'fresh)
@@ -575,7 +700,7 @@
                (make-plz-response :body "session:60:60:websocket"))
       (should (eq overleaf--websocket 'test-ws))
       (cl-letf (((symbol-function 'overleaf--flush-edit-queue) #'ignore))
-        (overleaf--parse-message 'test-ws "6:::2+[null,[\"abc\"],5]"))
+        (overleaf--parse-message 'test-ws "6:::1+[null,[\"abc\"],5]"))
       (should (equal (buffer-string) "abcLX"))
       (should-not buffer-read-only)
       (should (= overleaf--reconnect-delay 1))
@@ -664,7 +789,7 @@
               (let ((real-backup (symbol-function 'overleaf--save-local-backup)))
                 (cl-letf (((symbol-function 'overleaf--save-local-backup)
                            (lambda (text) (setq backup (funcall real-backup text)))))
-                  (overleaf--handle-initial-load nil "6:::2+[null,[\"server changed\"],5]"))))
+                  (overleaf--handle-initial-load nil "6:::1+[null,[\"server changed\"],5]"))))
             (should (equal (buffer-string) "server changed"))
             (should (equal (with-current-buffer backup (buffer-string)) "offline edits")))
         (when (get-buffer backup)
