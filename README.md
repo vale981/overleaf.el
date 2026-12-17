@@ -6,9 +6,7 @@
 [![MELPA](https://melpa.org/packages/overleaf-badge.svg)](https://melpa.org/#/overleaf)
 
 This package provides `overleaf-mode` that allows to
-live-edit $\LaTeX{}$ files on [overleaf](https://github.com/overleaf/overleaf). Changes made offline can be synced to overleaf using `ediff`.
-
-**Simultaneous edits from multiple sources are now supported but probably not entirely bug free. However, the worst thing that can happen is that people on overleaf might get an "out of sync" message and have to reload the page.**
+live-edit $\LaTeX{}$ files on [overleaf](https://github.com/overleaf/overleaf), together with collaborators. Changes made offline are merged when you reconnect, with `ediff` for changes that overlap.
 
 _Note that active development happens on the `dev` branch._ Changes are rebased into `main` if they're unlikely to break things too badly. If you want to use the most "stable" version, the tagged versions (c.f. MELPA stable) are the place to go.
 
