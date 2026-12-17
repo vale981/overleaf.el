@@ -81,14 +81,17 @@ It has :url, :project-id and :entities, an alist of
 ;;;; Files
 
 (defun overleaf-workspace--read-file (file binary)
-  "Return the contents of FILE, raw bytes if BINARY, or nil if missing."
+  "Return the contents of FILE, raw bytes if BINARY, or nil if missing.
+File name handlers are bypassed for local files: some, like openwith's,
+open a file in another program instead of reading it."
   (when (file-regular-p file)
     (with-temp-buffer
-      (if binary
-          (progn (set-buffer-multibyte nil)
-                 (insert-file-contents-literally file))
-        (let ((coding-system-for-read 'utf-8-unix))
-          (insert-file-contents file)))
+      (let ((file-name-handler-alist (and (file-remote-p file) file-name-handler-alist)))
+        (if binary
+            (progn (set-buffer-multibyte nil)
+                   (insert-file-contents-literally file))
+          (let ((coding-system-for-read 'utf-8-unix))
+            (insert-file-contents file))))
       (buffer-string))))
 
 (defun overleaf-workspace--write-file (file content binary)
@@ -262,32 +265,31 @@ Documents arrive as text, files as raw bytes."
 (defun overleaf-workspace--sync-entity (root meta entity old report done)
   "Bring the closed file of ENTITY in ROOT up to date, then call DONE.
 OLD is the entity as last synced, or nil.  REPORT is called with the
-path and what happened."
+path and what happened.  An error fails only this file."
   (let* ((path (car entity))
          (props (cdr entity))
          (binary (eq (plist-get props :type) 'file))
          (file (expand-file-name path root))
          (visiting (find-buffer-visiting file))
-         (finish (lambda (what &optional content)
-                   (pcase what
-                     ((or :write `(:merged ,_))
-                      (overleaf-workspace--write-file
-                       file (if (consp what) (cadr what) content) binary)
-                      (when (and visiting (not (buffer-modified-p visiting)))
-                        (with-current-buffer visiting (revert-buffer t t t)))))
-                   (pcase what
-                     ((or :write :synced `(:merged ,_))
-                      (if binary
-                          (plist-put props :hash (or (plist-get props :hash)
-                                                     (overleaf-workspace--hash content)))
-                        (overleaf-workspace--write-file
-                         (overleaf-workspace--base-file root path) content nil)))
-                     (:conflict
-                      (overleaf-workspace--write-file
-                       (overleaf-workspace--remote-file root path) content binary))
-                     (_ (when binary (plist-put props :hash (plist-get (cdr old) :hash)))))
-                   (funcall report path what)
-                   (funcall done))))
+         (fail (lambda (why)
+                 (funcall report path (list :failed why))
+                 (funcall done)))
+         ;; DECIDE returns what to do; DONE runs outside the error
+         ;; handler so that later files' errors are not caught here.
+         (finish (lambda (decide &optional content)
+                   (funcall report path
+                            (condition-case err
+                                (let ((what (funcall decide)))
+                                  (overleaf-workspace--apply-decision
+                                   root path props old visiting binary what content)
+                                  what)
+                              (error (list :failed (error-message-string err)))))
+                   (funcall done)))
+         (download (lambda (decide)
+                     (overleaf-workspace--download
+                      meta entity
+                      (lambda (remote) (funcall finish (lambda () (funcall decide remote)) remote))
+                      fail))))
     (cond
      ((overleaf-workspace--live-buffer root path)
       (funcall report path :live)
@@ -296,31 +298,51 @@ path and what happened."
       (funcall report path :unsaved)
       (funcall done))
      (binary
-      (let* ((local (overleaf-workspace--read-file file t))
-             (local-hash (and local (overleaf-workspace--hash local)))
-             (remote-hash (plist-get props :hash))
-             (base-hash (plist-get (cdr old) :hash)))
-        (if (and remote-hash (member (overleaf-workspace--decide-file local-hash base-hash remote-hash)
-                                     '(:synced :keep)))
-            (funcall finish (overleaf-workspace--decide-file local-hash base-hash remote-hash))
-          (overleaf-workspace--download
-           meta entity
-           (lambda (remote)
-             (funcall finish (overleaf-workspace--decide-file
-                              local-hash base-hash (or remote-hash (overleaf-workspace--hash remote)))
-                      remote))
-           (lambda (why) (funcall report path (list :failed why)) (funcall done))))))
+      (pcase (condition-case err
+                 (list :ok (when-let* ((local (overleaf-workspace--read-file file t)))
+                             (overleaf-workspace--hash local)))
+               (error (list :error (error-message-string err))))
+        (`(:error ,why) (funcall fail why))
+        (`(:ok ,local-hash)
+         (let* ((remote-hash (plist-get props :hash))
+                (base-hash (plist-get (cdr old) :hash))
+                (decided (and remote-hash
+                              (overleaf-workspace--decide-file local-hash base-hash remote-hash))))
+           (if (memq decided '(:synced :keep))
+               (funcall finish (lambda () decided))
+             (funcall download
+                      (lambda (remote)
+                        (overleaf-workspace--decide-file
+                         local-hash base-hash (or remote-hash (overleaf-workspace--hash remote))))))))))
      (t
-      (overleaf-workspace--download
-       meta entity
-       (lambda (remote)
-         (funcall finish
-                  (overleaf-workspace--decide
-                   (overleaf-workspace--read-file file nil)
-                   (overleaf-workspace--read-file (overleaf-workspace--base-file root path) nil)
-                   remote)
-                  remote))
-       (lambda (why) (funcall report path (list :failed why)) (funcall done)))))))
+      (funcall download
+               (lambda (remote)
+                 (overleaf-workspace--decide
+                  (overleaf-workspace--read-file file nil)
+                  (overleaf-workspace--read-file (overleaf-workspace--base-file root path) nil)
+                  remote)))))))
+
+(defun overleaf-workspace--apply-decision (root path props old visiting binary what content)
+  "Carry out WHAT, the sync decision for PATH in ROOT with server CONTENT.
+PROPS are the entity's current properties, OLD the entity as last
+synced, and VISITING a buffer visiting the file, if any."
+  (let ((file (expand-file-name path root)))
+    (pcase what
+      ((or :write `(:merged ,_))
+       (overleaf-workspace--write-file file (if (consp what) (cadr what) content) binary)
+       (when (and visiting (not (buffer-modified-p visiting)))
+         (with-current-buffer visiting (revert-buffer t t t)))))
+    (pcase what
+      ((or :write :synced `(:merged ,_))
+       (if binary
+           (plist-put props :hash (or (plist-get props :hash)
+                                      (overleaf-workspace--hash content)))
+         (overleaf-workspace--write-file
+          (overleaf-workspace--base-file root path) content nil)))
+      (:conflict
+       (overleaf-workspace--write-file
+        (overleaf-workspace--remote-file root path) content binary))
+      (_ (when binary (plist-put props :hash (plist-get (cdr old) :hash)))))))
 
 (defun overleaf-workspace--summary (results)
   "Describe the pull RESULTS, an alist of (PATH . WHAT)."
@@ -384,7 +406,10 @@ is called with the results, an alist of (PATH . WHAT)."
               entities
               (lambda (entity next)
                 (if (eq (plist-get (cdr entity) :type) 'folder)
-                    (progn (make-directory (expand-file-name (car entity) root) t)
+                    (progn (condition-case err
+                               (make-directory (expand-file-name (car entity) root) t)
+                             (error (funcall report (car entity)
+                                             (list :failed (error-message-string err)))))
                            (funcall next))
                   (overleaf-workspace--sync-entity
                    root meta entity (assoc (car entity) (plist-get meta :entities))

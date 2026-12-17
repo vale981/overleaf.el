@@ -134,6 +134,50 @@
       (should (file-exists-p "local-only.tex"))
       (should-not (assoc "local-only.tex" results)))))
 
+(defvar ow-opened-externally nil
+  "Files `ow-openwith-handler' was asked to read.")
+
+(defun ow-openwith-handler (operation &rest args)
+  "Like openwith's handler: reading a file opens it in another program."
+  (if (eq operation 'insert-file-contents)
+      (progn (push (car args) ow-opened-externally)
+             (error "Opened %s in external program" (file-name-nondirectory (car args))))
+    (let ((inhibit-file-name-handlers (cons 'ow-openwith-handler
+                                            (and (eq inhibit-file-name-operation operation)
+                                                 inhibit-file-name-handlers)))
+          (inhibit-file-name-operation operation))
+      (apply operation args))))
+
+(ert-deftest ow-pull-reads-files-past-openwith ()
+  ;; Cloning into a directory that already has the figures.
+  (ow-with-workspace ow-tree '(("d-main" . "m\n") ("d-sec" . "s\n") ("x-plot" . "img"))
+    (ow-set-file "figs/plot.png" "local img")
+    (let* ((ow-opened-externally nil)
+           (file-name-handler-alist (cons '("\\.png\\'" . ow-openwith-handler)
+                                          file-name-handler-alist))
+           (results (ow-pull)))
+      (should-not ow-opened-externally)
+      (should (eq (cdr (assoc "figs/plot.png" results)) :conflict))
+      (should-not overleaf-workspace--pulling)
+      (should (plist-get (overleaf-workspace--read root) :last-pull)))))
+
+(ert-deftest ow-pull-goes-on-after-an-error ()
+  (ow-with-workspace ow-tree '(("d-main" . "m\n") ("d-sec" . "s\n") ("x-plot" . "img"))
+    (let* ((write (symbol-function 'overleaf-workspace--write-file))
+           (results (cl-letf (((symbol-function 'overleaf-workspace--write-file)
+                               (lambda (file content binary)
+                                 (when (string-suffix-p "/main.tex" file)
+                                   (error "Disk full"))
+                                 (funcall write file content binary))))
+                      (ow-pull))))
+      (should (equal (cdr (assoc "main.tex" results)) '(:failed "Disk full")))
+      (should (eq (cdr (assoc "figs/sec.tex" results)) :write))
+      (should (equal (ow-file "figs/sec.tex") "s\n"))
+      (should-not overleaf-workspace--pulling)
+      ;; The next pull fetches what failed.
+      (should (eq (cdr (assoc "main.tex" (ow-pull))) :write))
+      (should (equal (ow-file "main.tex") "m\n")))))
+
 (ert-deftest ow-pull-skips-unsaved-buffers ()
   (ow-with-workspace ow-tree '(("d-main" . "m\n") ("d-sec" . "s\n") ("x-plot" . "img"))
     (ow-pull)

@@ -982,8 +982,11 @@ with :lines, :version and :ops, or with :error; nil for other messages."
                            (progn
                              (setq-local overleaf--join-lost-history t)
                              (overleaf--send-join-doc ws))
-                         (overleaf--warn "Could not join the document: %S"
-                                         (plist-get joined :error)))
+                         (overleaf--warn "Could not join the document %s: %S.  If it was \
+deleted or replaced on Overleaf, set `overleaf-document-id' to the new one."
+                                         overleaf-document-id (plist-get joined :error))
+                         (overleaf--connection-failed (current-buffer) overleaf--connection-token
+                                                      "Disconnected: could not join the document."))
                        nil)))
                 (version (1- (plist-get joined :version)))
                 (overleaf--is-overleaf-change t))

@@ -588,6 +588,27 @@
     (should-not overleaf--websocket)
     (should (equal overleaf--edit-queue '((:p 3 :i "L"))))))
 
+(ert-deftest oe-failed-join-disconnects ()
+  ;; A document deleted or replaced on Overleaf cannot be joined; the
+  ;; buffer must not stay read-only on an open socket.
+  (oe-with-connection-test
+    (let ((warned nil))
+      (cl-letf (((symbol-function 'websocket-send-text) #'ignore)
+                ((symbol-function 'display-warning)
+                 (lambda (_type message &rest _) (setq warned message))))
+        (setq-local overleaf--websocket 'test-ws
+                    overleaf--connection-token (list 'overleaf-connection)
+                    overleaf--doc-version -2
+                    buffer-read-only t)
+        (overleaf--send-join-doc 'test-ws)
+        (overleaf--handle-initial-load
+         'test-ws "6:::1+[{\"message\":\"doc updater could not load requested ops\"}]"))
+      (should (string-match-p "test-document" warned))
+      (should-not buffer-read-only)
+      (should-not overleaf--websocket)
+      (should-not overleaf--reconnect-timer)
+      (should (equal overleaf--edit-queue '((:p 3 :i "L")))))))
+
 (defun oe-undo-after-remote (remote)
   "Type XYZ after \"abc\", receive REMOTE, undo; return (BEFORE AFTER)."
   (oe-joined "abc" 5
